@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ai_PPT 原型总览</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body style="overflow:auto;min-width:auto">
+  <div class="overview-body">
+    <h1>ai_PPT · 原型总览</h1>
+    <p class="subtitle">已走快速路径：Design Spec 明确，直接生成高保真原型。桌面 Web · 1440×900 · 三栏工作台</p>
+
+    <div style="margin-bottom:24px">
+      <button class="btn-primary" id="flow-next" style="width:auto;display:inline-flex">流程演示：下一状态 →</button>
+      <span style="margin-left:12px;font-size:13px;color:var(--color-text-secondary)">空态 → 大纲确认 → 生成中 → 完成态</span>
+    </div>
+
+    <div class="proto-grid">
+      <a class="proto-card" href="workspace-empty.html">
+        <h3>01 · 空态</h3>
+        <p>初始进入，Task Stream 与预览区均为等待态。对应 Figma 截图基准。</p>
+        <span class="badge">步骤 ① 理解</span>
+      </a>
+      <a class="proto-card" href="workspace-outlining.html">
+        <h3>02 · 大纲确认</h3>
+        <p>证据归纳完成，展示 8 页可编辑大纲与「确认大纲」门禁按钮。</p>
+        <span class="badge">步骤 ④ 大纲</span>
+      </a>
+      <a class="proto-card" href="workspace-generating.html">
+        <h3>03 · 生成中</h3>
+        <p>逐页生成进度（第 5/8 页），右侧实时预览当前页幻灯片。</p>
+        <span class="badge">步骤 ⑤ 生成</span>
+      </a>
+      <a class="proto-card" href="workspace-completed.html">
+        <h3>04 · 完成态</h3>
+        <p>8 页全部完成，右栏逐页卡片展示，每页可切换预览/代码与复制 HTML。</p>
+        <span class="badge">步骤 ⑥ 预览</span>
+      </a>
+    </div>
+
+    <h2 style="font-size:18px;margin:40px 0 16px">可验证交互</h2>
+    <ul style="line-height:2;color:var(--color-text-secondary);padding-left:20px">
+      <li>任意工作区页：点击左下角「本地用户」→ 打开设置抽屉</li>
+      <li>完成态 / 生成中：点击「预览」「代码」Tab 切换视图</li>
+      <li>总览页：「流程演示」按钮循环跳转四个状态页</li>
+    </ul>
+
+    <p style="margin-top:32px;font-size:12px;color:var(--color-text-muted)">
+      本地预览：<a href="http://127.0.0.1:8765/index.html">http://127.0.0.1:8765/index.html</a>（需先启动 http-server，见 README.md）
+    </p>
+  </div>
+  <script src="assets/app.js"></script>
+</body>
+</html>

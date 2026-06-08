@@ -1,0 +1,10 @@
+{
+  "id": "1",
+  "name": "ai_PPT",
+  "project_type": "web",
+  "source": "new",
+  "repo_url": "git@github.com:8866mx-lab/ai_PPT.git",
+  "created_at": "2026-06-07 14:10:00",
+  "last_active": "2026-06-07 14:10:00",
+  "harness_version": "V7.1"
+}

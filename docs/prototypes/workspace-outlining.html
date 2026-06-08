@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1440" />
+  <title>ai_PPT 原型 · 大纲确认</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body data-state="outlining">
+  <div class="app">
+    <header class="topbar">
+      <div></div>
+      <div class="topbar-title">AI Agent 发展史 · 课程讲义</div>
+      <div class="steps">
+        <div class="step done">1</div><div class="step-line done"></div>
+        <div class="step done">2</div><div class="step-line done"></div>
+        <div class="step done">3</div><div class="step-line done"></div>
+        <div class="step active">4</div><div class="step-line"></div>
+        <div class="step">5</div><div class="step-line"></div>
+        <div class="step">6</div>
+      </div>
+    </header>
+    <div class="main">
+      <aside class="sidebar">
+        <div class="sidebar-header"><span class="logo">PPT</span><button class="icon-btn" aria-label="折叠"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg></button></div>
+        <div class="sidebar-body">
+          <button class="btn-primary"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>新建任务</button>
+          <div class="search-box"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg><input placeholder="搜索会话" /></div>
+          <div class="chat-list">
+            <div class="chat-item active"><div class="chat-item-title">AI Agent 发展史课件</div><div class="chat-item-status">待确认大纲</div></div>
+            <div class="chat-item"><div class="chat-item-title">公司年度总结汇报</div><div class="chat-item-status">已完成</div></div>
+          </div>
+        </div>
+        <div class="sidebar-footer" data-open-settings><div class="avatar">用</div><span>本地用户</span></div>
+      </aside>
+      <section class="center">
+        <div class="center-header">Task Stream</div>
+        <div class="stream">
+          <div class="bubble-user">帮我做一份 AI Agent 发展史的课件，面向产品经理，8 页左右，风格简洁专业。</div>
+          <div class="card"><div class="card-label">任务理解</div><p>场景识别：<strong>课程讲义</strong> · 受众：产品经理 · 建议页数：8 页 · 风格：简洁专业</p></div>
+          <div class="card"><div class="card-label">Planner 规划</div><ul class="checklist"><li><span class="check-dot done"></span>检索 AI Agent 发展历程与关键里程碑</li><li><span class="check-dot done"></span>整理主流框架与典型应用案例</li><li><span class="check-dot done"></span>生成 8 页课程大纲</li></ul></div>
+          <div class="card"><div class="card-label">证据归纳</div><ul><li>2023 年 AutoGPT 引爆 Agent 概念（来源：博查检索）</li><li>2024 年 Planner-Executor 架构成为主流范式</li><li>2025 年 Multi-Agent 协作进入生产场景</li></ul></div>
+          <div class="card active-stage">
+            <div class="card-label">大纲 · 待确认</div>
+            <ul class="outline-tree">
+              <li><span class="outline-num">1</span><span>封面：AI Agent 发展史</span></li>
+              <li><span class="outline-num">2</span><span>什么是 AI Agent？核心概念</span></li>
+              <li><span class="outline-num">3</span><span>发展阶段一：规则与脚本时代</span></li>
+              <li><span class="outline-num">4</span><span>发展阶段二：大模型 + 工具调用</span></li>
+              <li><span class="outline-num">5</span><span>发展阶段三：Multi-Agent 协作</span></li>
+              <li><span class="outline-num">6</span><span>主流框架对比：LangChain / AutoGen / CrewAI</span></li>
+              <li><span class="outline-num">7</span><span>典型应用案例与产品形态</span></li>
+              <li><span class="outline-num">8</span><span>总结与趋势展望</span></li>
+            </ul>
+            <button class="btn-primary" style="margin-top:16px;width:auto;padding:10px 32px">确认大纲，开始生成</button>
+          </div>
+        </div>
+        <div class="input-area">
+          <div class="input-wrap">
+            <button class="icon-btn"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg></button>
+            <textarea rows="1" placeholder="可在此修改大纲要求，如「第 6 页改为国内框架对比」"></textarea>
+            <button class="send-btn"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg></button>
+          </div>
+        </div>
+      </section>
+      <section class="right">
+        <div class="right-header">
+          <div class="right-title"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6"/></svg>AI Agent 发展史 PPT</div>
+          <div class="right-actions"><button class="right-action-btn disabled">分享</button><button class="right-action-btn disabled">放映</button><button class="right-action-btn disabled">下载</button></div>
+        </div>
+        <div class="slides-empty">
+          <p style="color:var(--color-text-secondary)">大纲确认后将开始逐页生成</p>
+          <p style="font-size:13px;color:var(--color-text-muted)">共 8 页 · 等待确认 · 生成后逐页卡片展示</p>
+        </div>
+      </section>
+    </div>
+  </div>
+  <div class="drawer-overlay" id="settings-overlay"></div>
+  <div class="drawer" id="settings-drawer">
+    <div class="drawer-header"><h2>系统设置</h2><button class="icon-btn" data-close-settings><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+    <div class="drawer-body"><div class="form-section">主 LLM</div><div class="form-group"><label>供应商</label><select><option>百炼</option></select></div><div class="form-group"><label>API Key</label><input type="password" placeholder="请输入" /></div></div>
+    <div class="drawer-footer"><button class="btn-primary" style="width:auto">保存</button><button class="btn-secondary">测试连接</button></div>
+  </div>
+  <script src="assets/app.js"></script>
+</body>
+</html>

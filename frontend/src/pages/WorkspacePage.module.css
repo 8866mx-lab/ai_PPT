@@ -1,0 +1,35 @@
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.main {
+  display: grid;
+  grid-template-columns:
+    var(--sidebar-width)
+    minmax(var(--center-panel-min), 1fr)
+    minmax(var(--right-panel-min), var(--right-panel-flex));
+  flex: 1;
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Center panel */
+.center {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--color-border);
+  background: var(--color-bg);
+  overflow: hidden;
+}
+
+.centerHeader {
+  padding: 16px 20px;
+  font-size: 15px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
