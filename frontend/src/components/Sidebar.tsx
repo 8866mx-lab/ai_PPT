@@ -8,6 +8,9 @@ interface SidebarProps {
   tasks: TaskListItem[]
   activeTaskId: string | null
   searchKeyword: string
+  tasksLoading?: boolean
+  tasksError?: string | null
+  onRetryTasks?: () => void
   onSearchChange: (keyword: string) => void
   onNewTask: () => void
   onSelectTask: (taskId: string) => void
@@ -43,6 +46,9 @@ const Sidebar: React.FC<SidebarProps> = ({
   tasks,
   activeTaskId,
   searchKeyword,
+  tasksLoading,
+  tasksError,
+  onRetryTasks,
   onSearchChange,
   onNewTask,
   onSelectTask,
@@ -114,9 +120,15 @@ const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         <div className={styles.chatList}>
-          {tasks.length === 0 && (
+          {tasksLoading ? (
+            <div className={styles.emptyList}>加载任务列表…</div>
+          ) : tasksError ? (
+            <button type="button" className={styles.errorList} onClick={onRetryTasks}>
+              {tasksError}，点击重试
+            </button>
+          ) : tasks.length === 0 ? (
             <div className={styles.emptyList}>暂无任务</div>
-          )}
+          ) : null}
           {tasks.map((task) => (
             <div
               key={task.id}

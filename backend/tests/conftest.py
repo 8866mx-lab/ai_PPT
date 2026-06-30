@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, Generator
 
 import pytest
@@ -42,9 +43,42 @@ async def test_client(test_engine: AsyncEngine) -> AsyncGenerator[AsyncClient, N
 
     app.dependency_overrides[get_db] = override_get_db
 
+    import src.db.session as db_session
+    import src.services.agent_service as agent_svc
+    import src.services.slide_service as slide_svc
+    import src.workflow.events as wf_events
+    import src.workflow.orchestrator as wf_orchestrator
+    import src.workflow.recovery as wf_recovery
+    import src.workflow.workflow_service as wf_service
+
+    db_session.async_session_maker = session_factory
+    agent_svc.async_session_maker = session_factory
+    slide_svc.async_session_maker = session_factory
+    wf_orchestrator.async_session_maker = session_factory
+    wf_events.async_session_maker = session_factory
+    wf_recovery.async_session_maker = session_factory
+
+    _bg_tasks: list[asyncio.Task[None]] = []
+    _orig_schedule = wf_orchestrator.schedule_advance
+
+    def _tracking_schedule(*args: object, **kwargs: object) -> None:
+        task = asyncio.create_task(
+            wf_service._workflow_wrapper(*args, **kwargs)  # type: ignore[arg-type]
+        )
+        _bg_tasks.append(task)
+
+    wf_orchestrator.schedule_advance = _tracking_schedule  # type: ignore[assignment]
+
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
+
+    for task in _bg_tasks:
+        task.cancel()
+    if _bg_tasks:
+        await asyncio.gather(*_bg_tasks, return_exceptions=True)
+    _bg_tasks.clear()
+    wf_orchestrator.schedule_advance = _orig_schedule
 
     app.dependency_overrides.clear()
 

@@ -14,6 +14,19 @@ from src.models.task import (
     TaskListResponse,
 )
 from src.utils.status_mapping import format_datetime, status_to_ui_step
+from src.workflow.service import ensure_task_stage_migrated
+from src.workflow.snapshot import build_task_snapshot
+from src.workflow.stages import TaskStage, legacy_status_for_stage, parse_stage
+
+
+def _task_status(task: Task) -> str:
+    return legacy_status_for_stage(
+        parse_stage(getattr(task, "current_stage", None) or task.status)
+    )
+
+
+def _task_current_stage(task: Task) -> str:
+    return parse_stage(getattr(task, "current_stage", None) or task.status).value
 
 
 def _slide_count_subquery() -> ScalarSelect[int]:
@@ -26,12 +39,14 @@ def _slide_count_subquery() -> ScalarSelect[int]:
 
 
 def _to_list_item(task: Task, slide_count: int) -> TaskListItemResponse:
+    status = _task_status(task)
     return TaskListItemResponse(
         id=task.id,
         title=task.title,
         scene_type=task.scene_type,
-        status=task.status,
-        ui_step=status_to_ui_step(task.status),
+        status=status,
+        current_stage=_task_current_stage(task),
+        ui_step=status_to_ui_step(status),
         page_count=task.page_count,
         slide_count=slide_count,
         created_at=format_datetime(task.created_at),
@@ -40,12 +55,14 @@ def _to_list_item(task: Task, slide_count: int) -> TaskListItemResponse:
 
 
 def _to_create_response(task: Task) -> TaskCreateResponse:
+    status = _task_status(task)
     return TaskCreateResponse(
         id=task.id,
         title=task.title,
         scene_type=task.scene_type,
-        status=task.status,
-        ui_step=status_to_ui_step(task.status),
+        status=status,
+        current_stage=_task_current_stage(task),
+        ui_step=status_to_ui_step(status),
         page_count=task.page_count,
         style=task.style,
         audience=task.audience,
@@ -62,18 +79,32 @@ def _to_detail_response(task: Task, slide_count: int) -> TaskDetailResponse:
             min(pending) if pending else max(s.index for s in task.slides)
         )
 
+    snap = build_task_snapshot(task)
     return TaskDetailResponse(
         id=task.id,
         title=task.title,
         scene_type=task.scene_type,
-        status=task.status,
-        ui_step=status_to_ui_step(task.status),
+        status=snap.status,
+        current_stage=snap.current_stage,
+        ui_step=snap.ui_step,
         page_count=task.page_count,
         style=task.style,
         audience=task.audience,
         current_slide_index=current_slide_index,
-        created_at=format_datetime(task.created_at),
-        updated_at=format_datetime(task.updated_at),
+        progress=snap.progress,
+        stage_progress=snap.stage_progress,
+        brief_version=snap.brief_version,
+        outline_version=snap.outline_version,
+        theme_version=snap.theme_version,
+        deck_version=snap.deck_version,
+        active_run_id=snap.active_run_id,
+        revision=snap.revision,
+        retry_count=snap.retry_count,
+        cancel_requested=snap.cancel_requested,
+        research_skipped=snap.research_skipped,
+        last_error=snap.last_error,
+        created_at=snap.created_at,
+        updated_at=snap.updated_at,
     )
 
 
@@ -121,7 +152,11 @@ async def create_task(
     *,
     title: str = "未命名任务",
 ) -> TaskCreateResponse:
-    task = Task(title=title or "未命名任务")
+    task = Task(
+        title=title or "未命名任务",
+        status="created",
+        current_stage=TaskStage.INIT.value,
+    )
     session.add(task)
     await session.commit()
     await session.refresh(task)
@@ -140,6 +175,7 @@ async def get_task(session: AsyncSession, task_id: str) -> TaskDetailResponse | 
     if task is None:
         return None
 
+    await ensure_task_stage_migrated(session, task)
     return _to_detail_response(task, len(task.slides))
 
 

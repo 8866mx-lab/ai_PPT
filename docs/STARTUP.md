@@ -87,9 +87,34 @@ set PYTHONPATH=..          # Windows CMD
 python scripts/init_db.py
 ```
 
-## 4. 启动后端（端口 8003）
+## 4. 启动后端（端口 8099 / 验收 8003）
 
-用户门禁验收环境：
+日常开发默认与 `backend/.env`、`frontend/.env` 一致：**8099**。
+
+### 一键重启（推荐，Windows PowerShell）
+
+在项目根目录 `Projects_Repo/1/`：
+
+```powershell
+.\scripts\dev\restart-backend.ps1          # 仅后端（默认 8099）
+.\scripts\dev\restart-frontend.ps1         # 仅前端（默认 5175）
+.\scripts\dev\restart-all.ps1              # 前后端一起重启
+```
+
+说明见 **`scripts/dev/README.md`**。
+
+### 手动启动
+
+用户门禁验收环境（端口 **8003**）：
+
+```bash
+cd backend
+set PYTHONPATH=..
+set APP_PORT=8099
+python -m uvicorn src.main:app --host 127.0.0.1 --port 8099
+```
+
+验收端口 8003 时将 `8099` 改为 `8003`。
 
 ```bash
 cd backend
@@ -108,7 +133,16 @@ curl http://127.0.0.1:8003/api/health
 
 ## 5. 启动前端（端口 5175）
 
-新开终端：
+`vite.config.ts` 已固定 `port: 5175`，一般直接：
+
+```bash
+cd frontend
+npm run dev
+```
+
+或 `.\scripts\dev\restart-frontend.ps1`。
+
+手动指定代理时：
 
 ```bash
 cd frontend

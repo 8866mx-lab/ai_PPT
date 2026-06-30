@@ -127,38 +127,37 @@ async def test_confirm_outline_success(
     test_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Confirm outline sets status=slide_planning and returns confirmed_at."""
-    # Patch background slide generation to avoid real LLM calls
+    """Confirm outline sets status and returns confirmed_at (theme step follows separately)."""
     monkeypatch.setattr(
-        "src.services.slide_service.start_slide_generation",
-        lambda task_id: None,
+        "src.workflow.orchestrator.schedule_advance",
+        lambda *a, **k: None,
     )
 
     r = await test_client.post(f"/api/tasks/{task_with_outline}/outline/confirm")
     assert r.status_code == 200
     data = r.json()["data"]
-    assert data["status"] == "slide_planning"
-    assert data["ui_step"] == 5
+    assert data["status"] == "awaiting_outline_confirm"
+    assert data["ui_step"] == 4
     assert "confirmed_at" in data
 
 
 @pytest.mark.asyncio
-async def test_confirm_outline_409_on_second_call(
+async def test_confirm_outline_idempotent_on_second_call(
     task_with_outline: str,
     test_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Second confirm on already-confirmed outline returns 409."""
+    """Second confirm returns 200 idempotent (outline already locked)."""
     monkeypatch.setattr(
-        "src.services.slide_service.start_slide_generation",
-        lambda task_id: None,
+        "src.workflow.orchestrator.schedule_advance",
+        lambda *a, **k: None,
     )
 
     r1 = await test_client.post(f"/api/tasks/{task_with_outline}/outline/confirm")
     assert r1.status_code == 200
 
     r2 = await test_client.post(f"/api/tasks/{task_with_outline}/outline/confirm")
-    assert r2.status_code == 409
+    assert r2.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -169,8 +168,8 @@ async def test_put_outline_409_after_confirm(
 ) -> None:
     """PUT outline after confirmation returns 409."""
     monkeypatch.setattr(
-        "src.services.slide_service.start_slide_generation",
-        lambda task_id: None,
+        "src.workflow.orchestrator.schedule_advance",
+        lambda *a, **k: None,
     )
 
     await test_client.post(f"/api/tasks/{task_with_outline}/outline/confirm")
@@ -191,12 +190,12 @@ async def test_put_outline_409_after_confirm(
 @pytest.fixture
 async def task_with_slides(test_client: AsyncClient, test_engine: AsyncEngine) -> str:
     """Create a task and seed it with a slide row using the test DB."""
-    from src.db.models import Slide
+    from src.db.models import Slide, Task
+    from src.workflow.stages import TaskStage
 
     r = await test_client.post("/api/tasks", json={"title": "幻灯片测试"})
     task_id: str = r.json()["data"]["id"]
 
-    # Insert slide via the test_engine so it is visible to test_client (same DB)
     session_factory = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
     async with session_factory() as session:
         slide = Slide(
@@ -210,6 +209,13 @@ async def task_with_slides(test_client: AsyncClient, test_engine: AsyncEngine) -
             verify_status="pass",
         )
         session.add(slide)
+        task = await session.get(Task, task_id)
+        assert task is not None
+        task.current_stage = TaskStage.PREVIEW_READY.value
+        task.status = "completed"
+        task.outline_version = 1
+        task.theme_version = 1
+        task.stage_progress = {"outline_confirmed": True, "theme_confirmed": True}
         await session.commit()
 
     return task_id

@@ -15,29 +15,10 @@ from src.models.message import (
     SendMessageResponse,
 )
 from src.utils.status_mapping import format_datetime, status_to_ui_step
-
-# Statuses where the task is actively generating slides; new messages are blocked
-GENERATING_STATUSES = frozenset(
-    {
-        "slide_planning",
-        "asset_matching",
-        "generating_html",
-        "verifying",
-        "regenerating",
-    }
-)
-
-# Statuses where the agent pipeline is already running (pre-outline stages)
-_AGENT_RUNNING_STATUSES = frozenset(
-    {
-        "understanding",
-        "clarifying",
-        "planning",
-        "collecting",
-        "summarizing",
-        "outlining",
-    }
-)
+from src.workflow.groups import is_agent_running, is_generating
+from src.workflow.service import task_stage, transition_task
+from src.workflow.stages import TaskStage, legacy_status_for_stage
+from src.workflow.transitions import TransitionContext
 
 _STALE_AGENT_SECONDS = 120
 
@@ -85,20 +66,27 @@ async def send_message(
 
     Returns (response, conflict_message).
     conflict_message is set when the task is in a generating state.
-    Agent is started when task is in 'created' or 'awaiting_outline_confirm' status.
+    Agent is started when task is in INIT or FAILED_RETRYABLE status.
     """
     task = await session.get(Task, task_id)
     if task is None:
         return None, None
 
-    if task.status in GENERATING_STATUSES:
+    stage = task_stage(task)
+
+    if is_generating(stage):
         return None, "任务正在生成中，请稍后再发送"
 
-    if task.status in _AGENT_RUNNING_STATUSES:
+    if is_agent_running(stage):
         if _is_stale_agent(task):
-            task.status = "created"
-            await session.commit()
+            await transition_task(
+                session,
+                task_id,
+                TaskStage.INIT,
+                context=TransitionContext(is_user_retry=True),
+            )
             await session.refresh(task)
+            stage = task_stage(task)
         else:
             return None, "Agent 正在处理中，请稍候"
 
@@ -107,16 +95,25 @@ async def send_message(
     await session.commit()
     await session.refresh(message)
 
-    current_status = task.status
+    current_stage = task_stage(task)
 
-    # Trigger agent pipeline for fresh tasks or if user sends another message
-    # after outline confirmation (future re-runs are not part of T-010 scope).
-    if current_status in ("created", "failed"):
+    if current_stage in (TaskStage.INIT, TaskStage.FAILED_RETRYABLE):
         from src.services.agent_service import start_agent_task
 
-        start_agent_task(task_id, content)
-        current_status = "understanding"
+        if current_stage == TaskStage.FAILED_RETRYABLE:
+            retry_result = await transition_task(
+                session,
+                task_id,
+                TaskStage.INIT,
+                context=TransitionContext(is_user_retry=True),
+            )
+            if not retry_result.ok:
+                return None, retry_result.error.message if retry_result.error else "重试失败"
 
+        start_agent_task(task_id, content)
+        current_stage = TaskStage.INTENT_PARSED
+
+    legacy = legacy_status_for_stage(current_stage)
     return (
         SendMessageResponse(
             message=SendMessageItemResponse(
@@ -125,8 +122,8 @@ async def send_message(
                 content=message.content,
                 created_at=format_datetime(message.created_at),
             ),
-            task_status=current_status,
-            ui_step=status_to_ui_step(current_status),
+            task_status=legacy,
+            ui_step=status_to_ui_step(legacy),
         ),
         None,
     )

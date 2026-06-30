@@ -57,6 +57,7 @@ class AppSettings(BaseSettings):
     app_port: int = 8099
     database_url: str = "sqlite+aiosqlite:///./data/app.db"
     debug: bool = False
+    use_langgraph: bool = True
 
 
 _config_manager: ConfigManager[AppSettings] | None = None

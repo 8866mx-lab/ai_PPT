@@ -25,7 +25,7 @@ async def test_send_and_list_messages(test_client: AsyncClient) -> None:
     assert send_body["code"] == 200
     assert send_body["data"]["message"]["role"] == "user"
     assert send_body["data"]["message"]["content"] == "帮我做一份课件"
-    assert send_body["data"]["task_status"] == "created"
+    assert send_body["data"]["task_status"] == "understanding"
 
     list_resp = await test_client.get(f"/api/tasks/{task_id}/messages")
     assert list_resp.status_code == 200
@@ -49,6 +49,7 @@ async def test_send_message_conflict_when_generating(
         task = await session.get(Task, task_id)
         assert task is not None
         task.status = "generating_html"
+        task.current_stage = "HTML_RENDERING"
         await session.commit()
 
     resp = await test_client.post(

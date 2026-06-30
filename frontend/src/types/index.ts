@@ -1,4 +1,5 @@
 export type {
+  TaskStage,
   TaskStatus,
   SceneType,
   MessageRole,
@@ -15,6 +16,13 @@ export type {
   TaskDeleteData,
   ApiResponse,
   PaginatedData,
+} from './task'
+
+export {
+  LEGACY_STATUS_TO_STAGE,
+  STAGE_TO_LEGACY_STATUS,
+  parseTaskStage,
+  legacyStatusForStage,
 } from './task'
 
 export type { Message, MessagesData, SendMessageData } from './message'
@@ -49,3 +57,24 @@ export type {
   SseSlideReadyData,
   SseErrorData,
 } from './sse'
+
+export type {
+  TaskSnapshotData,
+  AgentEvent,
+  TaskEventsData,
+  ConfirmationKind,
+  PageStatus,
+  ConfirmActionData,
+  ClarificationQuestion,
+  ClarificationOption,
+  RequirementSummaryItem,
+  ClarificationFormData,
+  ClarificationResponse,
+  WorkflowEventType,
+  ArtifactRef,
+  BriefSummaryData,
+  BriefSummaryFieldValue,
+  BriefFieldSource,
+  ClarificationTraceEvent,
+  DefaultSettingItem,
+} from './workflow'

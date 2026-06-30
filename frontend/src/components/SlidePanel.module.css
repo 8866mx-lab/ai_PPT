@@ -82,4 +82,104 @@
   justify-content: center;
   color: var(--color-text-muted);
   gap: 12px;
+  padding: 24px;
+}
+
+.panelSectionTitle {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  align-self: flex-start;
+  width: 100%;
+}
+
+.summaryList {
+  margin: 0 0 16px;
+  padding-left: 18px;
+  font-size: 13px;
+  color: var(--color-text);
+  align-self: flex-start;
+  width: 100%;
+}
+
+.outlinePreviewCard {
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-bg);
+  font-size: 13px;
+  width: 100%;
+}
+
+.outlinePreviewCard ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--color-text-secondary);
+}
+
+.presentOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  background: #0f0f12;
+  color: #fff;
+}
+
+.presentToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 20px;
+  font-size: 14px;
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.presentCloseBtn {
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  background: transparent;
+  color: inherit;
+  padding: 6px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.presentStage {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  min-height: 0;
+}
+
+.presentIframe {
+  width: min(100%, calc((100vh - 120px) * 16 / 9));
+  aspect-ratio: 16 / 9;
+  border: none;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.presentNav {
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+  padding: 16px;
+}
+
+.presentNavBtn {
+  padding: 8px 20px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  cursor: pointer;
+}
+
+.presentNavBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }

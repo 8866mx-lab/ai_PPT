@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
 
@@ -28,6 +28,24 @@ class Task(Base):
     title: Mapped[str] = mapped_column(String(255), default="未命名任务")
     scene_type: Mapped[str] = mapped_column(String(32), default="general")
     status: Mapped[str] = mapped_column(String(64), default="created")
+    current_stage: Mapped[str] = mapped_column(String(64), default="INIT")
+    progress: Mapped[float] = mapped_column(Float, default=0.0)
+    stage_progress: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    brief_version: Mapped[int] = mapped_column(Integer, default=0)
+    outline_version: Mapped[int] = mapped_column(Integer, default=0)
+    theme_version: Mapped[int] = mapped_column(Integer, default=0)
+    deck_version: Mapped[int] = mapped_column(Integer, default=0)
+    active_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    research_skipped: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_error: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    last_event_sequence: Mapped[int] = mapped_column(Integer, default=0)
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    running_stage: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    paused: Mapped[bool] = mapped_column(Boolean, default=False)
     page_count: Mapped[int] = mapped_column(Integer, default=10)
     style: Mapped[str] = mapped_column(String(255), default="")
     audience: Mapped[str] = mapped_column(String(255), default="")
@@ -65,6 +83,120 @@ class Task(Base):
         back_populates="task",
         cascade="all, delete-orphan",
     )
+    artifacts: Mapped[list[TaskArtifact]] = relationship(
+        back_populates="task",
+        cascade="all, delete-orphan",
+    )
+    events: Mapped[list[TaskEvent]] = relationship(
+        back_populates="task",
+        cascade="all, delete-orphan",
+    )
+    checkpoints: Mapped[list[TaskCheckpoint]] = relationship(
+        back_populates="task",
+        cascade="all, delete-orphan",
+    )
+    workflow_runs: Mapped[list[WorkflowRun]] = relationship(
+        back_populates="task",
+        cascade="all, delete-orphan",
+    )
+
+
+class TaskArtifact(Base):
+    """Versioned artifact reference (brief, outline, theme, slide_plan, html, export)."""
+
+    __tablename__ = "task_artifacts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    task_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        index=True,
+    )
+    artifact_type: Mapped[str] = mapped_column(String(32))
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    slide_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    payload_ref: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+    )
+
+    task: Mapped[Task] = relationship(back_populates="artifacts")
+
+
+class TaskEvent(Base):
+    """Persisted workflow/agent events for replay and SSE catch-up."""
+
+    __tablename__ = "task_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    task_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        index=True,
+    )
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    sequence: Mapped[int] = mapped_column(Integer)
+    stage: Mapped[str] = mapped_column(String(64), default="")
+    type: Mapped[str] = mapped_column(String(64))
+    label: Mapped[str] = mapped_column(String(255), default="")
+    progress: Mapped[float | None] = mapped_column(Float, nullable=True)
+    public_payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+    )
+
+    task: Mapped[Task] = relationship(back_populates="events")
+
+
+class TaskCheckpoint(Base):
+    """Recoverable checkpoint after key workflow stages."""
+
+    __tablename__ = "task_checkpoints"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    task_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        index=True,
+    )
+    stage: Mapped[str] = mapped_column(String(64))
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    artifact_refs: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+    )
+
+    task: Mapped[Task] = relationship(back_populates="checkpoints")
+
+
+class WorkflowRun(Base):
+    """Idempotent workflow run record per stage attempt."""
+
+    __tablename__ = "workflow_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    task_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        index=True,
+    )
+    run_id: Mapped[str] = mapped_column(String(36), index=True)
+    stage: Mapped[str] = mapped_column(String(64))
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True)
+    status: Mapped[str] = mapped_column(String(16), default="running")
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+    task: Mapped[Task] = relationship(back_populates="workflow_runs")
 
 
 class Message(Base):

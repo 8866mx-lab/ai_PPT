@@ -39,11 +39,14 @@ async def startup() -> None:
         hydrate_settings_from_env,
         sync_runtime_settings,
     )
+    from src.workflow.recovery import recover_stale_tasks
 
     async with async_session_maker() as session:
         row = await ensure_settings_row(session)
         row = await hydrate_settings_from_env(session, row)
         sync_runtime_settings(row)
+
+    await recover_stale_tasks()
 
 
 server.on_startup(startup)

@@ -14,6 +14,7 @@ class TaskListItemResponse(BaseModel):
     title: str
     scene_type: str
     status: str
+    current_stage: str
     ui_step: int
     page_count: int
     slide_count: int
@@ -33,6 +34,7 @@ class TaskCreateResponse(BaseModel):
     title: str
     scene_type: str
     status: str
+    current_stage: str
     ui_step: int
     page_count: int
     style: str
@@ -46,11 +48,24 @@ class TaskDetailResponse(BaseModel):
     title: str
     scene_type: str
     status: str
+    current_stage: str
     ui_step: int
     page_count: int
     style: str
     audience: str
     current_slide_index: int | None
+    progress: float = 0.0
+    stage_progress: dict[str, object] = Field(default_factory=dict)
+    brief_version: int = 0
+    outline_version: int = 0
+    theme_version: int = 0
+    deck_version: int = 0
+    active_run_id: str | None = None
+    revision: int = 1
+    retry_count: int = 0
+    cancel_requested: bool = False
+    research_skipped: bool = False
+    last_error: dict[str, object] | None = None
     created_at: str
     updated_at: str
 

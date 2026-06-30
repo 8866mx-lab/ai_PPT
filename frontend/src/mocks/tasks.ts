@@ -1,5 +1,10 @@
 import type { ApiResponse, PaginatedData, TaskCreateData, TaskDeleteData, TaskDetailData, TaskListItem } from '@/types'
+import { LEGACY_STATUS_TO_STAGE } from '@/types'
 import { clearRuntime, getRuntime, initRuntimeForTask, setTaskUpdateHandler } from './store'
+
+function stageForStatus(status: TaskListItem['status']): TaskListItem['current_stage'] {
+  return LEGACY_STATUS_TO_STAGE[status]
+}
 
 /** Internal mock store for tasks (allows mutation at runtime) */
 export interface MockTaskEntity {
@@ -99,6 +104,7 @@ export function mockGetTasks(keyword?: string): ApiResponse<PaginatedData<TaskLi
     title: t.title,
     scene_type: t.scene_type,
     status: t.status,
+    current_stage: stageForStatus(t.status),
     ui_step: t.ui_step,
     page_count: t.page_count,
     slide_count: t.slide_count,
@@ -131,11 +137,24 @@ export function mockGetTask(taskId: string): ApiResponse<TaskDetailData> {
       title: t.title,
       scene_type: t.scene_type,
       status: t.status,
+      current_stage: stageForStatus(t.status),
       ui_step: t.ui_step,
       page_count: t.page_count,
       style: t.style,
       audience: t.audience,
       current_slide_index: t.current_slide_index,
+      progress: 0,
+      stage_progress: {},
+      brief_version: 0,
+      outline_version: 0,
+      theme_version: 0,
+      deck_version: 0,
+      active_run_id: null,
+      revision: 1,
+      retry_count: 0,
+      cancel_requested: false,
+      research_skipped: false,
+      last_error: null,
       created_at: t.created_at,
       updated_at: t.updated_at,
     },
@@ -168,6 +187,7 @@ export function mockCreateTask(title?: string): ApiResponse<TaskCreateData> {
       title: t.title,
       scene_type: t.scene_type,
       status: t.status,
+      current_stage: stageForStatus(t.status),
       ui_step: t.ui_step,
       page_count: t.page_count,
       style: t.style,

@@ -1,0 +1,315 @@
+.wizard {
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  padding: 16px;
+  background: var(--color-bg-subtle, #f7f8fa);
+  margin: 12px 0;
+}
+
+.header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.groupTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.headerRight {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.progress {
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.nav {
+  display: flex;
+  gap: 4px;
+}
+
+.navBtn {
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg);
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  color: var(--color-text-secondary);
+}
+
+.navBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.reason {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.cardGrid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.optionCard {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: #fff;
+  cursor: pointer;
+  text-align: left;
+  min-height: 88px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.optionCard:hover:not(:disabled) {
+  border-color: var(--color-primary, #1677ff);
+}
+
+.optionCardSelected {
+  border-color: var(--color-primary, #1677ff);
+  box-shadow: 0 0 0 1px var(--color-primary, #1677ff);
+}
+
+.optionBody {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.optionId {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.optionLabel {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text);
+}
+
+.optionDesc {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  line-height: 1.4;
+}
+
+.radio {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--color-border);
+  border-radius: 50%;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.radioOn {
+  border-color: var(--color-primary, #1677ff);
+  box-shadow: inset 0 0 0 3px #fff, inset 0 0 0 8px var(--color-primary, #1677ff);
+}
+
+.textInput {
+  width: 100%;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 10px;
+  font-size: 13px;
+  resize: vertical;
+  background: var(--color-bg);
+}
+
+/* Agent-style form card */
+.agentForm {
+  border: 1px solid var(--color-border, #e8e8e8);
+  border-radius: 12px;
+  background: var(--color-bg, #fff);
+  overflow: hidden;
+  margin-top: 8px;
+}
+
+.formHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-border, #f0f0f0);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.formIcon {
+  opacity: 0.6;
+}
+
+.formTitle {
+  color: var(--color-text);
+}
+
+.formBody {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.fieldBlock {
+  margin: 0;
+}
+
+.fieldTitle {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.fieldHint {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-muted);
+}
+
+.pillRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pill {
+  border: 1px solid var(--color-border, #e0e0e0);
+  border-radius: 999px;
+  padding: 8px 16px;
+  font-size: 13px;
+  background: var(--color-bg, #fff);
+  color: var(--color-text);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.pill:hover:not(:disabled) {
+  border-color: var(--color-text-muted);
+}
+
+.pillSelected {
+  background: var(--color-text, #1a1a1a);
+  border-color: var(--color-text, #1a1a1a);
+  color: #fff;
+}
+
+.pillDefault {
+  background: var(--color-bg-subtle, #f0f0f0);
+  border-color: var(--color-border, #e0e0e0);
+  color: var(--color-text-secondary);
+  cursor: default;
+}
+
+.pill:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.stepIndicator {
+  margin-top: 12px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  text-align: right;
+}
+
+.compact {
+  padding: 12px;
+  margin: 12px 0 0;
+}
+
+.sectionTitle {
+  margin: 0 0 10px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.questionStack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.questionBlock {
+  border-top: 1px solid var(--color-border);
+  padding-top: 10px;
+}
+
+.questionBlock:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+
+.questionHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.questionText {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text);
+}
+
+.compact .cardGrid {
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.compact .optionCard {
+  min-height: 56px;
+  padding: 10px;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.compact .optionLabel {
+  font-size: 12px;
+}
+
+.compact .optionDesc {
+  font-size: 10px;
+}
+
+.compact .reason {
+  margin: 0;
+  font-size: 11px;
+}
+
+.compact .textInput {
+  padding: 8px;
+}
+
+@media (max-width: 640px) {
+  .cardGrid {
+    grid-template-columns: 1fr;
+  }
+}

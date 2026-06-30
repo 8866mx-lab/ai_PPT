@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 import uuid
 from typing import Any
 
@@ -27,6 +28,8 @@ from src.services import image_adapter, llm_adapter
 from src.services.llm_adapter import LLMCallError
 from src.services import prompts as ppt_prompts
 from src.utils.status_mapping import status_to_ui_step
+from src.workflow.service import transition_task_by_id
+from src.workflow.stages import TaskStage
 
 logger = get_logger()
 
@@ -237,7 +240,7 @@ async def _generate_html(
             [{"role": "user", "content": base_prompt + retry_suffix}],
             system_prompt=ppt_prompts.HTML_GENERATOR_SYSTEM,
             fallback_key=None,
-            max_tokens=8192,
+            max_tokens=4096,  # 从 8192 降至 4096，预计可提速 40-50%
             temperature=0.6,
         )
 
@@ -278,12 +281,8 @@ def _extract_html_section(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Verifier (rule-based)
+# Verifier (rule-based) — implementation in services/verifier/slide_verifier.py
 # ---------------------------------------------------------------------------
-
-
-def _count_cjk(text: str) -> int:
-    return sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
 
 
 def _verify_slide(
@@ -292,29 +291,11 @@ def _verify_slide(
     page: dict[str, Any],
 ) -> tuple[bool, list[str]]:
     """Rule-based HTML verifier. Returns (ok, issues)."""
-    issues: list[str] = []
-    if not html_code.strip():
-        issues.append("HTML 为空")
-        return False, issues
-    if "<section" not in html_code.lower():
-        issues.append("缺少 <section> 根元素")
-    has_title = any(tag in html_code.lower() for tag in ["<h1", "<h2", "<h3", "<title"])
-    if not has_title:
-        issues.append("未找到标题元素 (h1/h2/h3)")
+    from src.services.verifier.slide_verifier import verify_slide
 
-    layout = str(slide_plan.get("layout_type", "content"))
-    min_chars = 30 if layout in {"cover", "toc"} else 80
-    if _count_cjk(html_code) < min_chars:
-        issues.append(f"页面汉字过少（<{min_chars}），内容不充实")
-
-    for bullet in page.get("bullet_points", []):
-        snippet = str(bullet)[:12]
-        if snippet and snippet not in html_code:
-            issues.append(f"大纲要点未呈现: {snippet}…")
-
-    if issues:
-        return False, issues
-    return True, []
+    index = int(page.get("index", 0) or 0)
+    result = verify_slide(html_code, slide_plan, page, slide_index=index or None)
+    return result.passed, list(result.issues)
 
 
 # ---------------------------------------------------------------------------
@@ -371,16 +352,41 @@ async def _upsert_slide(
             return slide_id
 
 
-async def _update_task_status(task_id: str, status: str) -> None:
-    from sqlalchemy import update
+async def _update_task_status(task_id: str, stage: TaskStage, message: str, **kwargs: Any) -> None:
+    """Transition task stage via workflow service (no direct status writes)."""
+    patch = kwargs.pop("stage_progress_patch", None)
+    stage_progress = {"message": message}
+    if isinstance(patch, dict):
+        stage_progress.update(patch)
+    result = await transition_task_by_id(
+        task_id,
+        stage,
+        progress=kwargs.pop("progress", None),
+        stage_progress_patch=stage_progress,
+        bump_deck_version=kwargs.pop("bump_deck_version", False),
+        last_error=kwargs.pop("last_error", None),
+        record_artifact=kwargs.pop("record_artifact", None),
+        **kwargs,
+    )
+    if not result.ok:
+        assert result.error is not None
+        raise RuntimeError(result.error.message)
+    snap = result.snapshot
+    assert snap is not None
+    await _broadcast(
+        task_id,
+        "status",
+        {
+            "status": snap.status,
+            "current_stage": snap.current_stage,
+            "ui_step": snap.ui_step,
+            "message": message,
+        },
+    )
 
-    from src.db.models import Task
 
-    async with async_session_maker() as session:
-        await session.execute(
-            update(Task).where(Task.id == task_id).values(status=status)
-        )
-        await session.commit()
+async def _emit_status(task_id: str, stage: TaskStage, message: str, **kwargs: Any) -> None:
+    await _update_task_status(task_id, stage, message, **kwargs)
 
 
 async def _save_assistant_message_slide(task_id: str, content: str) -> None:
@@ -403,17 +409,6 @@ async def _broadcast(task_id: str, event_type: str, data: dict[str, Any]) -> Non
     await agent_broadcast(task_id, event_type, data)
 
 
-async def _emit_status(task_id: str, status: str, message: str) -> None:
-
-    ui_step = status_to_ui_step(status)
-    await _update_task_status(task_id, status)
-    await _broadcast(
-        task_id,
-        "status",
-        {"status": status, "ui_step": ui_step, "message": message},
-    )
-
-
 # ---------------------------------------------------------------------------
 # Per-page pipeline
 # ---------------------------------------------------------------------------
@@ -425,21 +420,32 @@ async def _generate_one_slide(
     task_context: dict[str, Any],
     total_pages: int,
     extra_instruction: str = "",
+    *,
+    update_workflow_stage: bool = True,
 ) -> tuple[str, str, str]:
     """Run the full pipeline for a single outline page.
 
     Returns (html_code, verify_status, slide_id).
+
+    When ``update_workflow_stage`` is False (theme sample preview), skip task stage
+    transitions so theme-confirm guards are not tripped before the user confirms design.
     """
     index: int = page.get("index", 1)
 
-    # Broadcast progress
+    async def _maybe_emit_status(stage: TaskStage, message: str, **kwargs: Any) -> None:
+        if update_workflow_stage:
+            await _emit_status(task_id, stage, message, **kwargs)
+
+    # 1. Slide Planner
     await _broadcast(
         task_id,
         "slide_progress",
         {"index": index, "total": total_pages, "phase": "slide_planning"},
     )
-
-    # 1. Slide Planner
+    await _maybe_emit_status(
+        TaskStage.CONTENT_GENERATING,
+        f"正在规划第 {index} 页内容",
+    )
     slide_plan = await _slide_planner(page, task_context, extra_instruction)
 
     # 2. Image generation (always try for non-toc pages)
@@ -452,6 +458,10 @@ async def _generate_one_slide(
             "slide_progress",
             {"index": index, "total": total_pages, "phase": "asset_matching"},
         )
+        await _maybe_emit_status(
+            TaskStage.ASSET_GENERATING,
+            f"正在生成第 {index} 页配图",
+        )
         hint = ppt_prompts.image_prompt(visual_hints[0], page, task_context)
         img_uri = await image_adapter.generate_image(hint)
         images.append(img_uri)
@@ -462,6 +472,10 @@ async def _generate_one_slide(
         task_id,
         "slide_progress",
         {"index": index, "total": total_pages, "phase": "generating_html"},
+    )
+    await _maybe_emit_status(
+        TaskStage.HTML_RENDERING,
+        f"正在生成第 {index} 页 HTML",
     )
 
     html_code = ""
@@ -480,6 +494,10 @@ async def _generate_one_slide(
             task_id,
             "slide_progress",
             {"index": index, "total": total_pages, "phase": "verifying"},
+        )
+        await _maybe_emit_status(
+            TaskStage.VERIFYING,
+            f"正在校验第 {index} 页",
         )
         ok, issues = _verify_slide(html_code, slide_plan, page)
         if ok:
@@ -503,12 +521,33 @@ async def _generate_one_slide(
         else:
             verify_status = "fail"
             logger.error("Slide verify failed after max retries", task_id=task_id, index=index)
+            from src.workflow.agent_timeline import emit_agent_verify_issue
+
+            issue_text = f"第 {index} 页校验未通过：{'; '.join(issues[:3]) if issues else '内容异常'}"
+            # Use PREVIEW_READY stage so the card appears after outline confirmation
+            await emit_agent_verify_issue(
+                task_id,
+                text=issue_text,
+                stage=TaskStage.PREVIEW_READY.value,
+                slide_index=index,
+            )
 
     # 4. Save to DB
     title: str = page.get("title", "")
     slide_id = await _upsert_slide(
         task_id, index, title, html_code, slide_plan, assets, verify_status
     )
+    if update_workflow_stage:
+        await _update_task_status(
+            task_id,
+            TaskStage.VERIFYING,
+            f"第 {index} 页已保存",
+            record_artifact=(
+                "html",
+                str(index),
+                {"slide_id": slide_id, "verify_status": verify_status},
+            ),
+        )
 
     # 5. Broadcast slide_ready
     await _broadcast(
@@ -520,6 +559,15 @@ async def _generate_one_slide(
             "preview_url": f"/api/tasks/{task_id}/slides/{index}",
         },
     )
+
+    from src.workflow.checkpoints import create_checkpoint_by_task_id
+
+    if update_workflow_stage:
+        await create_checkpoint_by_task_id(
+            task_id,
+            stage=f"HTML_RENDERING:{index}",
+            artifact_refs={"slide_id": slide_id, "index": index},
+        )
 
     return html_code, verify_status, slide_id
 
@@ -534,7 +582,9 @@ _running_generations: set[str] = set()
 async def generate_slides_for_task(task_id: str) -> None:
     """Background coroutine: generate all slides for *task_id*.
 
-    Called after the user confirms the outline.
+    DEPRECATED — not used on the production path. Slide generation is triggered via
+    ``start_slide_generation`` → ``workflow_service`` slides 图段 →
+    ``generate_slides_for_orchestrator``. Kept for reference/tests only.
     """
     if task_id in _running_generations:
         logger.warning("Slide generation already running", task_id=task_id)
@@ -552,14 +602,14 @@ async def generate_slides_for_task(task_id: str) -> None:
                 {"code": 500, "message": f"幻灯片生成异常: {exc}"},
             )
         with contextlib.suppress(Exception):
-            await _update_task_status(task_id, "failed")
+            await _update_task_status(
+                task_id,
+                TaskStage.FAILED_RETRYABLE,
+                f"幻灯片生成异常: {exc}",
+                last_error={"code": 500, "message": str(exc)},
+            )
     finally:
         _running_generations.discard(task_id)
-        # Close streams when done
-        from src.services.agent_service import _close_streams
-
-        with contextlib.suppress(Exception):
-            await _close_streams(task_id)
 
 
 async def _get_outline_pages(task_id: str) -> list[dict[str, Any]]:
@@ -590,11 +640,17 @@ async def _get_task_context(task_id: str) -> dict[str, Any]:
     from sqlalchemy import select
 
     from src.db.models import EvidenceSource, Message, OutlinePage, Task
+    from src.workflow.artifact_store import load_pinned
+    from src.workflow.schemas.artifacts import DeckOutline, DeckTheme, TaskBrief
 
     async with async_session_maker() as session:
         task = await session.get(Task, task_id)
         if task is None:
             return {}
+
+        pinned_outline = await load_pinned(session, task_id, "outline", DeckOutline)
+        pinned_theme = await load_pinned(session, task_id, "theme", DeckTheme)
+        pinned_brief = await load_pinned(session, task_id, "brief", TaskBrief)
 
         msg_stmt = (
             select(Message)
@@ -632,19 +688,35 @@ async def _get_task_context(task_id: str) -> dict[str, Any]:
 
         return {
             "id": task.id,
-            "title": task.title,
+            "title": pinned_brief.topic if pinned_brief else task.title,
             "scene_type": task.scene_type,
-            "audience": task.audience,
-            "style": task.style,
-            "page_count": task.page_count,
+            "audience": pinned_brief.audience if pinned_brief else task.audience,
+            "style": pinned_brief.visual_style if pinned_brief else task.style,
+            "page_count": pinned_brief.slide_count_target if pinned_brief else task.page_count,
             "user_brief": user_brief,
             "evidence_text": evidence_text,
             "outline_titles": outline_titles,
+            "pinned_outline_version": int(task.outline_version or 0),
+            "pinned_theme_version": int(task.theme_version or 0),
+            "theme_tokens": pinned_theme.color_tokens if pinned_theme else {},
+            "deck_outline": pinned_outline.model_dump(by_alias=True) if pinned_outline else None,
         }
 
 
-async def _generate_slides_inner(task_id: str) -> None:
-    await _emit_status(task_id, "slide_planning", "正在规划幻灯片页面结构")
+async def _get_completed_slide_indices(task_id: str) -> set[int]:
+    from sqlalchemy import select
+
+    from src.db.models import Slide
+
+    async with async_session_maker() as session:
+        stmt = select(Slide.index).where(Slide.task_id == task_id)
+        rows = (await session.scalars(stmt)).all()
+        return set(rows)
+
+
+async def _generate_slides_inner(task_id: str) -> dict[str, Any]:
+    logger.info("Starting batch slide generation", task_id=task_id)
+    await _emit_status(task_id, TaskStage.SLIDE_PLANNING, "正在规划幻灯片页面结构")
 
     pages = await _get_outline_pages(task_id)
     task_context = await _get_task_context(task_id)
@@ -653,10 +725,16 @@ async def _generate_slides_inner(task_id: str) -> None:
     pages = pages[:_MAX_PAGE_COUNT]
     total = len(pages)
 
+    logger.info("Batch generation initialized", task_id=task_id, total_pages=total)
+
     if total == 0:
         logger.warning("No outline pages found for slide generation", task_id=task_id)
-        await _update_task_status(task_id, "completed")
-        return
+        await _update_task_status(task_id, TaskStage.PREVIEW_READY, "生成完成")
+        return {"total": 0, "summary": "无大纲页面"}
+
+    completed = await _get_completed_slide_indices(task_id)
+    failed_indices: list[int] = []
+    generated_this_run = 0
 
     fallback_note = (
         "\n> ⚠️ LLM Key 未配置，幻灯片内容为降级占位，请在「系统设置」配置 API Key 后重新生成。"
@@ -670,23 +748,122 @@ async def _generate_slides_inner(task_id: str) -> None:
     )
 
     for page in pages:
-        await _generate_one_slide(task_id, page, task_context, total)
-        await asyncio.sleep(0.2)  # brief pause between pages
-
-    await _emit_status(task_id, "completed", "所有幻灯片生成完成")
-
-    completion_msg = (
-        f"已成功生成 {total} 页幻灯片！您可以在右侧查看预览和 HTML 代码。"
-        f"{fallback_note}{image_note}"
+        idx = int(page["index"])
+        if idx in completed:
+            logger.info("Skipping already generated slide", task_id=task_id, index=idx)
+            continue
+        try:
+            logger.info("Starting slide generation", task_id=task_id, index=idx, total=total)
+            # 批量生成时不更新全局任务状态，避免状态转换冲突（VERIFYING → CONTENT_GENERATING 不允许）
+            await _generate_one_slide(task_id, page, task_context, total, update_workflow_stage=False)
+            generated_this_run += 1
+            logger.info("Slide generation completed", task_id=task_id, index=idx, generated_count=generated_this_run)
+        except Exception as exc:
+            failed_indices.append(idx)
+            logger.error("Single slide generation failed", task_id=task_id, index=idx, error=str(exc), exc_info=True)
+            with contextlib.suppress(Exception):
+                await _broadcast(
+                    task_id,
+                    "error",
+                    {"code": 500, "message": f"第 {idx} 页生成失败，继续生成后续页面"},
+                )
+            # Continue generating remaining slides even if one fails
+        await asyncio.sleep(0.2)
+    
+    logger.info(
+        "Batch slide generation finished",
+        task_id=task_id,
+        generated_this_run=generated_this_run,
+        total_completed=len(completed) + generated_this_run,
+        total_expected=total,
+        failed=failed_indices,
     )
+
+    success_count = len(completed) + generated_this_run
+    logger.info(
+        "Generation summary",
+        task_id=task_id,
+        previously_completed=len(completed),
+        generated_this_run=generated_this_run,
+        success_count=success_count,
+        total_expected=total,
+        failed_indices=failed_indices,
+    )
+    
+    if success_count == 0 and failed_indices:
+        await _update_task_status(
+            task_id,
+            TaskStage.FAILED_RETRYABLE,
+            "所有页面生成失败",
+            last_error={"code": 500, "message": f"失败页面: {failed_indices}"},
+        )
+        return {"total": 0, "summary": "生成失败", "failed": failed_indices}
+
+    if failed_indices:
+        await _emit_status(
+            task_id,
+            TaskStage.PREVIEW_READY,
+            f"已完成 {success_count}/{total} 页，{len(failed_indices)} 页失败",
+            progress=success_count / total if total > 0 else 1.0,
+            stage_progress_patch={"failed_slides": failed_indices},
+        )
+        completion_msg = (
+            f"批量生成完成：成功 {success_count} 页，失败 {len(failed_indices)} 页（页码：{', '.join(map(str, failed_indices[:5]))}{'...' if len(failed_indices) > 5 else ''}）。"
+            f"您可以在右侧查看预览，失败的页面可单独重试。"
+            f"{fallback_note}{image_note}"
+        )
+    else:
+        await _emit_status(task_id, TaskStage.PREVIEW_READY, "所有幻灯片生成完成", progress=1.0)
+        completion_msg = (
+            f"已成功生成 {total} 页幻灯片！您可以在右侧查看预览和 HTML 代码。"
+            f"{fallback_note}{image_note}"
+        )
+    
+    from src.workflow.checkpoints import create_checkpoint_by_task_id
+
+    await create_checkpoint_by_task_id(task_id, stage=TaskStage.PREVIEW_READY, artifact_refs={"total": total})
+    # 生成完成后停在 PREVIEW_READY，不自动转到 DONE（用户查看预览后可手动导出或编辑）
     await _save_assistant_message_slide(task_id, completion_msg)
 
-    logger.info("Slide generation completed", task_id=task_id, total=total)
+    logger.info(
+        "Slide generation completed successfully",
+        task_id=task_id,
+        total=total,
+        success=success_count,
+        failed=len(failed_indices),
+    )
+    return {
+        "total": total,
+        "success": success_count,
+        "failed": failed_indices,
+        "summary": f"成功生成 {success_count}/{total} 页幻灯片",
+    }
+
+
+async def generate_slides_for_orchestrator(
+    task_id: str,
+    *,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Orchestrator entry — resume-safe slide batch generation."""
+    return await _generate_slides_inner(task_id)
+
+
+async def regenerate_slide_for_orchestrator(
+    task_id: str,
+    index: int,
+    instruction: str,
+    *,
+    run_id: str | None = None,
+) -> None:
+    await _regen_inner(task_id, index, instruction)
 
 
 def start_slide_generation(task_id: str) -> None:
-    """Schedule slide generation as a fire-and-forget asyncio task."""
-    asyncio.create_task(generate_slides_for_task(task_id))
+    """Schedule slide generation via workflow orchestrator."""
+    from src.workflow.orchestrator import schedule_advance
+
+    schedule_advance(task_id)
 
 
 # ---------------------------------------------------------------------------
@@ -719,11 +896,11 @@ async def regenerate_single_slide(
     finally:
         _running_regen.discard(key)
         with contextlib.suppress(Exception):
-            await _update_task_status(task_id, "completed")
+            await _update_task_status(task_id, TaskStage.PREVIEW_READY, "重生成结束")
 
 
 async def _regen_inner(task_id: str, index: int, instruction: str) -> None:
-    await _emit_status(task_id, "regenerating", f"正在重新生成第 {index} 页")
+    await _emit_status(task_id, TaskStage.EDITING, f"正在重新生成第 {index} 页")
 
     pages = await _get_outline_pages(task_id)
     task_context = await _get_task_context(task_id)
@@ -738,15 +915,17 @@ async def _regen_inner(task_id: str, index: int, instruction: str) -> None:
     await _generate_one_slide(task_id, target_page, task_context, total, instruction)
 
     # Update task status back to completed
-    await _emit_status(task_id, "completed", f"第 {index} 页已重新生成")
+    await _emit_status(task_id, TaskStage.PREVIEW_READY, f"第 {index} 页已重新生成")
 
     # Save an assistant message
     await _save_assistant_message_slide(task_id, f"第 {index} 页已更新，请在右侧查看新的预览。")
 
 
 def start_slide_regeneration(task_id: str, index: int, instruction: str) -> None:
-    """Schedule single-slide regeneration as a fire-and-forget asyncio task."""
-    asyncio.create_task(regenerate_single_slide(task_id, index, instruction))
+    """Schedule single-slide regeneration via orchestrator."""
+    from src.workflow.orchestrator import schedule_advance
+
+    schedule_advance(task_id, slide_index=index, instruction=instruction)
 
 
 # ---------------------------------------------------------------------------

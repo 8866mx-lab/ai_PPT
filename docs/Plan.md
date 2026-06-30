@@ -95,10 +95,13 @@
 
 ## 五、功能详情（开发时逐个展开）
 
+> 架构口径以 `docs/ARCHITECTURE.md` 为准。
+
 ### F07 Agent 主流程
 
-- Planner-Executor-Verifier 三角色
-- 状态机驱动，SSE 推送 `status` / `plan_step` / `slide_progress` / `slide_ready`
+- 当前：固定 WorkflowNode Pipeline + `orchestrator.py` 模块级编排（非独立 Planner 引擎）
+- PEV 三角色为演进方向，见 `docs/ARCHITECTURE.md`
+- 状态机驱动，SSE 推送 `task.snapshot` / `workflow` / `slide_progress` / `slide_ready`
 - 大纲确认前顺序不可跳；确认后逐页生成
 
 ### F09-F10 右栏幻灯片卡片
@@ -130,3 +133,15 @@
 **阶段 4：E2E 回归**
 
 1. 完整流程：输入 → 澄清 → 大纲确认 → 生成 → 预览/代码 → 局部修改
+
+## 七、C→P→E→V 迁移（2026-06-27 起）
+
+> 口径：`docs/ARCHITECTURE.md` M1–M5。原 T-001~T-014 MVP 已全部 PASS；以下为架构升级增量。
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| M1 | `agent.*` 事件 + Agent Timeline + 澄清历史保留 + PRD §3.2.1 交互 | **已完成** |
+| M2 | LangGraph：`coordinator → clarify interrupt → planner` 图骨架 | **M2-002 已完成**（MemorySaver + interrupt_before；澄清提交 resume；`USE_LANGGRAPH=false` 默认） |
+| M3 | Executor 环 + 搜索/阅读/演示事件收敛 | **已完成**（M3-001 后端环 + M3-002 presentation/UI） |
+| M4 | Verifier 修复 replan | **已完成** |
+| M5 | 下线 orchestrator 主路径 | **已完成**（LangGraph 为主路径；orchestrator 保留门禁/slide 段） |

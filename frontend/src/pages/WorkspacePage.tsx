@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useCallback } from 'react'
+import React, { useEffect, useState, useCallback, useRef } from 'react'
+import { message } from 'antd'
 import { useParams, useNavigate } from 'react-router-dom'
 import TopBar from '@/components/TopBar'
 import Sidebar from '@/components/Sidebar'
@@ -8,17 +9,30 @@ import SettingsDrawer from '@/components/SettingsDrawer'
 import { useTaskStore } from '@/stores/useTaskStore'
 import { useWorkspaceStore } from '@/stores/useWorkspaceStore'
 import { connectTaskStream } from '@/services/streamService'
-import type { TaskListItem, UiStep } from '@/types'
+import type { TaskListItem } from '@/types'
+import { shouldShowRightPanel } from '@/utils/previewPanel'
 import styles from './WorkspacePage.module.css'
 
 const WorkspacePage: React.FC = () => {
   const { taskId } = useParams<{ taskId?: string }>()
   const navigate = useNavigate()
 
-  const { tasks, activeTaskId, fetchTasks, addTask, removeTask, setActiveTask, updateTaskInList } =
+  const { tasks, activeTaskId, loading: tasksLoading, error: tasksError, fetchTasks, addTask, removeTask, setActiveTask, updateTaskInList } =
     useTaskStore()
 
-  const { loadWorkspace, reset, handleStreamEvent } = useWorkspaceStore()
+  const {
+    loadWorkspace,
+    reset,
+    refreshSlides,
+    handleStreamEvent,
+    setStreamConnected,
+    setStreamReconnecting,
+    lastEventSequence,
+  } = useWorkspaceStore()
+
+  const lastSeqRef = useRef(0)
+  const handleTaskUpdateRef = useRef<(patch: Partial<TaskListItem> & { id: string }) => void>(() => {})
+  const activeTaskFromListRef = useRef<TaskListItem | null>(null)
 
   const [searchKeyword, setSearchKeyword] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -31,11 +45,14 @@ const WorkspacePage: React.FC = () => {
   useEffect(() => {
     if (taskId) {
       setActiveTask(taskId)
+    } else {
+      setActiveTask(null)
     }
   }, [taskId, setActiveTask])
 
   useEffect(() => {
     if (taskId) {
+      lastSeqRef.current = 0
       void loadWorkspace(taskId)
     } else {
       reset()
@@ -43,21 +60,28 @@ const WorkspacePage: React.FC = () => {
     }
   }, [taskId, loadWorkspace, reset])
 
+  useEffect(() => {
+    if (!taskId) return
+
+    lastSeqRef.current = lastEventSequence
+  }, [taskId, lastEventSequence])
+
   const activeTaskFromList = tasks.find((t) => t.id === activeTaskId) ?? null
   const activeTask = localTask ?? activeTaskFromList
-  const activeStep: UiStep = activeTask ? activeTask.ui_step : 1
 
   const handleTaskUpdate = useCallback(
     (patch: Partial<TaskListItem> & { id: string }) => {
       updateTaskInList(patch.id, patch)
       setLocalTask((prev) => {
-        const base = prev ?? activeTaskFromList
+        const base = prev ?? activeTaskFromListRef.current
         if (!base || base.id !== patch.id) return prev
         return { ...base, ...patch }
       })
     },
-    [updateTaskInList, activeTaskFromList]
+    [updateTaskInList]
   )
+
+  handleTaskUpdateRef.current = handleTaskUpdate
 
   const handleRefreshTask = useCallback(() => {
     void fetchTasks(searchKeyword || undefined)
@@ -65,42 +89,39 @@ const WorkspacePage: React.FC = () => {
 
   useEffect(() => {
     if (!taskId) return
-    const disconnect = connectTaskStream(taskId, (event) => {
-      handleStreamEvent(taskId, event, handleTaskUpdate)
-      if (event.event === 'status' || event.event === 'slide_ready' || event.event === 'agent_error') {
-        void loadWorkspace(taskId)
+
+    setStreamConnected(false)
+    const disconnect = connectTaskStream(
+      taskId,
+      (event) => {
+        handleStreamEvent(taskId, event, (patch) => handleTaskUpdateRef.current(patch))
+        lastSeqRef.current = useWorkspaceStore.getState().lastEventSequence
+        if (event.event === 'slide_ready') {
+          void refreshSlides(taskId)
+        }
+      },
+      {
+        getAfterSequence: () => lastSeqRef.current,
+        onConnected: () => {
+          setStreamConnected(true)
+          setStreamReconnecting(false)
+        },
+        onReconnecting: () => {
+          message.warning({ content: '连接中断，正在重连…', duration: 3 })
+        },
       }
-    })
-    return disconnect
-  }, [taskId, handleStreamEvent, handleTaskUpdate, loadWorkspace])
+    )
 
-  const AGENT_POLL_STATUSES = [
-    'understanding',
-    'clarifying',
-    'planning',
-    'collecting',
-    'summarizing',
-    'outlining',
-    'slide_planning',
-    'asset_matching',
-    'generating_html',
-    'verifying',
-    'regenerating',
-  ] as const
-
-  useEffect(() => {
-    if (!taskId || !activeTask) return
-    if (!AGENT_POLL_STATUSES.includes(activeTask.status as (typeof AGENT_POLL_STATUSES)[number])) {
-      return
+    return () => {
+      disconnect()
+      setStreamConnected(false)
+      setStreamReconnecting(false)
     }
-    const timer = window.setInterval(() => {
-      void loadWorkspace(taskId)
-      void fetchTasks()
-    }, 3000)
-    return () => window.clearInterval(timer)
-  }, [taskId, activeTask?.status, loadWorkspace, fetchTasks])
+    // SSE 连接只随 taskId 建立/销毁；回调走 ref，避免 task 更新触发反复重连
+  }, [taskId, handleStreamEvent, refreshSlides, setStreamConnected, setStreamReconnecting])
 
   useEffect(() => {
+    activeTaskFromListRef.current = activeTaskFromList
     if (activeTaskFromList) {
       setLocalTask(activeTaskFromList)
     }
@@ -118,8 +139,14 @@ const WorkspacePage: React.FC = () => {
     const newTask = await addTask()
     if (newTask) {
       navigate(`/workspace/${newTask.id}`)
+      return
     }
-  }, [addTask, navigate])
+    message.error('创建任务失败，请确认后端已启动')
+    void fetchTasks(searchKeyword || undefined)
+    if (taskId) {
+      void loadWorkspace(taskId)
+    }
+  }, [addTask, navigate, fetchTasks, searchKeyword, taskId, loadWorkspace])
 
   const handleSelectTask = useCallback(
     (id: string) => {
@@ -139,6 +166,10 @@ const WorkspacePage: React.FC = () => {
     [removeTask, activeTaskId, navigate, reset]
   )
 
+  const { slides } = useWorkspaceStore()
+
+  const showRightPanel = shouldShowRightPanel(slides)
+
   const topBarTitle = activeTask
     ? activeTask.scene_type === 'course_lecture'
       ? `${activeTask.title} · 课程讲义`
@@ -149,12 +180,15 @@ const WorkspacePage: React.FC = () => {
 
   return (
     <div className={styles.app}>
-      <TopBar title={topBarTitle} activeStep={activeStep} />
-      <div className={styles.main}>
+      <TopBar title={topBarTitle} />
+      <div className={`${styles.main} ${!showRightPanel ? styles.mainCentered : ''}`}>
         <Sidebar
           tasks={tasks}
           activeTaskId={activeTaskId}
           searchKeyword={searchKeyword}
+          tasksLoading={tasksLoading}
+          tasksError={tasksError}
+          onRetryTasks={() => void fetchTasks(searchKeyword || undefined)}
           onSearchChange={handleSearchChange}
           onNewTask={() => void handleNewTask()}
           onSelectTask={handleSelectTask}
@@ -162,17 +196,16 @@ const WorkspacePage: React.FC = () => {
           onOpenSettings={() => setSettingsOpen(true)}
         />
 
-        <section className={styles.center}>
-          <div className={styles.centerHeader}>Task Stream</div>
+        <section className={`${styles.center} ${!showRightPanel ? styles.centerFocused : ''}`}>
           <TaskStream
-            taskId={taskId ?? activeTaskId}
+            taskId={taskId ?? null}
             task={activeTask}
             onTaskUpdate={(task) => handleTaskUpdate(task)}
             onRefreshTask={handleRefreshTask}
           />
         </section>
 
-        <SlidePanel task={activeTask} />
+        {showRightPanel ? <SlidePanel task={activeTask} /> : null}
       </div>
 
       <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />

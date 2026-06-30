@@ -228,6 +228,7 @@ async def test_agent_pipeline_saves_steps_and_evidence_in_fallback(
     assert detail_resp.status_code == 200
     detail = detail_resp.json()["data"]
     assert detail["status"] == "awaiting_outline_confirm"
+    assert detail["current_stage"] == "OUTLINE_GENERATED"
     assert detail["ui_step"] == 4
 
 
@@ -278,7 +279,7 @@ async def test_agent_pipeline_sse_events_broadcast(
     status_events = [e for e in events if e["event"] == "status"]
     statuses = [e["data"]["status"] for e in status_events]
     # Pipeline must progress through these stages in order
-    for expected_status in ("understanding", "planning", "outlining", "awaiting_outline_confirm"):
+    for expected_status in ("understanding", "planning", "summarizing", "awaiting_outline_confirm"):
         assert expected_status in statuses, f"Expected status '{expected_status}' in SSE stream"
 
 

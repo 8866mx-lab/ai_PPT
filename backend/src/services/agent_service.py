@@ -25,6 +25,9 @@ from src.services import llm_adapter, search_adapter
 from src.services.llm_adapter import LLMCallError
 from src.services import prompts as ppt_prompts
 from src.utils.status_mapping import status_to_ui_step
+from src.workflow.service import transition_task_by_id
+from src.workflow.stages import TaskStage
+from src.workflow.transitions import TransitionContext
 
 logger = get_logger()
 
@@ -76,16 +79,37 @@ async def _close_streams(task_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _update_status(task_id: str, status: str) -> None:
-    from sqlalchemy import update
-
-    from src.db.models import Task
-
-    async with async_session_maker() as session:
-        await session.execute(
-            update(Task).where(Task.id == task_id).values(status=status)
-        )
-        await session.commit()
+async def _emit_status(task_id: str, stage: TaskStage, message: str, **kwargs: Any) -> None:
+    patch = kwargs.pop("stage_progress_patch", None)
+    stage_progress = {"message": message}
+    if isinstance(patch, dict):
+        stage_progress.update(patch)
+    result = await transition_task_by_id(
+        task_id,
+        stage,
+        context=kwargs.pop("context", None),
+        progress=kwargs.pop("progress", None),
+        stage_progress_patch=stage_progress,
+        set_research_skipped=kwargs.pop("set_research_skipped", None),
+        bump_brief_version=kwargs.pop("bump_brief_version", False),
+        last_error=kwargs.pop("last_error", None),
+        **kwargs,
+    )
+    if not result.ok:
+        assert result.error is not None
+        raise RuntimeError(result.error.message)
+    snap = result.snapshot
+    assert snap is not None
+    await _broadcast(
+        task_id,
+        "status",
+        {
+            "status": snap.status,
+            "current_stage": snap.current_stage,
+            "ui_step": snap.ui_step,
+            "message": message,
+        },
+    )
 
 
 async def _patch_task_meta(
@@ -407,12 +431,11 @@ _running_agents: set[str] = set()
 
 
 async def run_agent(task_id: str, user_message: str) -> None:
-    """Execute the full agent pipeline for *task_id*.
+    """Execute the full monolithic agent pipeline for *task_id*.
 
-    Stages: understanding → clarifying → planning → collecting → summarizing
-            → outlining → awaiting_outline_confirm
-
-    Designed to run as an asyncio background task.
+    DEPRECATED — not on the production path. ``message_service.send_message`` calls
+    ``start_agent_task`` → orchestrator granular nodes instead. This entry remains
+    for tests and legacy reference only.
     """
     if task_id in _running_agents:
         logger.warning("Agent already running for task", task_id=task_id)
@@ -425,13 +448,19 @@ async def run_agent(task_id: str, user_message: str) -> None:
         logger.error("Agent pipeline crashed", task_id=task_id, error_msg=str(exc))
         err_msg = f"Agent 处理失败：{exc}"
         with contextlib.suppress(Exception):
-            await _update_status(task_id, "failed")
+            await _emit_status(
+                task_id,
+                TaskStage.FAILED_RETRYABLE,
+                err_msg,
+                last_error={"code": 500, "message": err_msg},
+            )
             await _save_assistant_message(task_id, err_msg)
             await _broadcast(
                 task_id,
                 "status",
                 {
                     "status": "failed",
+                    "current_stage": TaskStage.FAILED_RETRYABLE.value,
                     "ui_step": status_to_ui_step("failed"),
                     "message": err_msg,
                 },
@@ -443,22 +472,34 @@ async def run_agent(task_id: str, user_message: str) -> None:
             )
     finally:
         _running_agents.discard(task_id)
-        await _close_streams(task_id)
 
 
-async def _emit_status(task_id: str, status: str, message: str) -> None:
-    ui_step = status_to_ui_step(status)
-    await _update_status(task_id, status)
-    await _broadcast(
-        task_id,
-        "status",
-        {"status": status, "ui_step": ui_step, "message": message},
-    )
+async def run_agent_pipeline_for_orchestrator(
+    task_id: str,
+    user_message: str,
+    *,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Entry for workflow orchestrator — runs agent without in-memory dedup."""
+    await _run_agent_inner(task_id, user_message)
+    from sqlalchemy import func, select
+
+    from src.db.models import OutlinePage
+
+    async with async_session_maker() as session:
+        count = await session.scalar(
+            select(func.count()).select_from(OutlinePage).where(OutlinePage.task_id == task_id)
+        )
+    return {"page_count": int(count or 0), "progress": 0.55, "run_id": run_id}
 
 
 async def _run_agent_inner(task_id: str, user_message: str) -> None:
-    # ---- Stage: understanding ----
-    await _emit_status(task_id, "understanding", "正在理解任务需求")
+    """Monolithic pre-outline agent coroutine (legacy).
+
+    DEPRECATED — production uses orchestrator nodes + pipeline/*.py. Called only by
+    ``run_agent`` and ``run_agent_pipeline_for_orchestrator`` (orphan node path).
+    """
+    await _emit_status(task_id, TaskStage.INTENT_PARSED, "正在理解任务需求")
     understanding = await _stage_understanding(user_message)
 
     # Extract and persist task metadata
@@ -480,14 +521,25 @@ async def _run_agent_inner(task_id: str, user_message: str) -> None:
     await asyncio.sleep(0.3)
 
     # ---- Stage: clarifying ----
-    await _emit_status(task_id, "clarifying", "正在澄清需求细节")
+    await _emit_status(task_id, TaskStage.CLARIFYING, "正在澄清需求细节")
     clarify_msg = await _stage_clarify(user_message, understanding)
     await _save_assistant_message(task_id, clarify_msg)
+
+    await _emit_status(
+        task_id,
+        TaskStage.REQUIREMENT_CONFIRMED,
+        "需求已确认",
+        bump_brief_version=True,
+        progress=0.15,
+    )
+    from src.workflow.checkpoints import create_checkpoint_by_task_id
+
+    await create_checkpoint_by_task_id(task_id, stage=TaskStage.REQUIREMENT_CONFIRMED)
 
     await asyncio.sleep(0.5)
 
     # ---- Stage: planning ----
-    await _emit_status(task_id, "planning", "正在规划任务步骤")
+    await _emit_status(task_id, TaskStage.RESEARCH_PLANNED, "正在规划任务步骤")
     steps = await _stage_planning(user_message, understanding)
     await _save_plan_steps(task_id, steps)
 
@@ -510,39 +562,67 @@ async def _run_agent_inner(task_id: str, user_message: str) -> None:
     await asyncio.sleep(0.2)
 
     # ---- Stage: collecting ----
-    await _emit_status(task_id, "collecting", "正在联网检索素材")
     search_skipped = not search_adapter.is_search_available()
-    search_query = (
-        f"{title} {user_message}".strip() if title else user_message
-    )
-    search_results = (
-        await search_adapter.web_search(search_query, count=8)
-        if not search_skipped
-        else []
-    )
+    if search_skipped:
+        await _emit_status(
+            task_id,
+            TaskStage.EVIDENCE_READY,
+            "联网检索已跳过，进入证据整理",
+            set_research_skipped=True,
+            context=TransitionContext(research_skipped=True),
+            progress=0.35,
+        )
+        search_results: list[dict[str, str]] = []
+    else:
+        await _emit_status(task_id, TaskStage.RESEARCHING, "正在联网检索素材")
+        search_query = (
+            f"{title} {user_message}".strip() if title else user_message
+        )
+        search_results = await search_adapter.web_search(search_query, count=8)
+        await _emit_status(
+            task_id,
+            TaskStage.EVIDENCE_READY,
+            "证据材料已就绪",
+            progress=0.45,
+        )
 
     await asyncio.sleep(0.3)
 
-    # ---- Stage: summarizing ----
-    await _emit_status(task_id, "summarizing", "正在归纳证据要点")
+    # ---- Stage: summarizing (within EVIDENCE_READY) ----
     summary_points = await _stage_summarize(user_message, search_results)
     await _save_evidence(
         task_id, summary_points, search_results, search_skipped=search_skipped
+    )
+    await create_checkpoint_by_task_id(
+        task_id,
+        stage=TaskStage.EVIDENCE_READY,
+        artifact_refs={"search_skipped": search_skipped},
     )
 
     await asyncio.sleep(0.3)
 
     # ---- Stage: outlining ----
-    await _emit_status(task_id, "outlining", "正在生成大纲")
+    await _emit_status(task_id, TaskStage.OUTLINE_GENERATED, "正在生成大纲")
     pages = await _stage_outline(
         user_message, understanding, summary_points, search_results
     )
     await _save_outline(task_id, pages)
+    await create_checkpoint_by_task_id(
+        task_id,
+        stage=TaskStage.OUTLINE_GENERATED,
+        artifact_refs={"page_count": len(pages)},
+    )
 
     await asyncio.sleep(0.3)
 
-    # ---- Stage: awaiting_outline_confirm ----
-    await _emit_status(task_id, "awaiting_outline_confirm", "大纲已生成，请确认后继续")
+    # ---- Awaiting outline confirm (same stage, flag in stage_progress) ----
+    await _emit_status(
+        task_id,
+        TaskStage.OUTLINE_GENERATED,
+        "大纲已生成，请确认后继续",
+        stage_progress_patch={"awaiting_outline_confirm": True},
+        progress=0.55,
+    )
 
     # Notify user via assistant message
     search_note = "" if not search_skipped else "\n> ⚠️ 联网检索已跳过（SEARCH_API_KEY 未配置）。"
@@ -562,8 +642,10 @@ async def _run_agent_inner(task_id: str, user_message: str) -> None:
 
 
 def start_agent_task(task_id: str, user_message: str) -> None:
-    """Schedule the agent coroutine as a fire-and-forget asyncio task."""
-    asyncio.create_task(run_agent(task_id, user_message))
+    """Schedule agent via workflow orchestrator (DB lease + idempotency)."""
+    from src.workflow.orchestrator import schedule_advance
+
+    schedule_advance(task_id, user_message=user_message)
 
 
 # ---------------------------------------------------------------------------

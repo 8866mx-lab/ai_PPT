@@ -4,6 +4,7 @@ outline management, slide generation, and regeneration routes."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
@@ -42,7 +43,17 @@ from src.models.task import (
     TaskDetailResponse,
     TaskListResponse,
 )
+from src.models.confirmation import (
+    ConfirmActionResponse,
+    SubmitClarificationRequest,
+    UpdateOutlineRequest,
+    UpdateThemeRequest,
+)
 from src.services import agent_service, file_service, message_service, slide_service, task_service
+from src.services import confirmation_service
+from src.workflow.groups import is_outline_locked
+from src.workflow.service import ensure_outline_ready_for_confirm, task_stage, transition_task
+from src.workflow.stages import TaskStage, legacy_status_for_stage
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -173,22 +184,146 @@ async def upload_file(
     return success_response(data)
 
 
+@router.get("/{task_id}/snapshot", response_model=None)
+async def get_task_snapshot(
+    task_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    from src.workflow.orchestrator import get_task_snapshot as load_snapshot
+    from src.workflow.orchestrator import resume_stalled_task
+
+    snap = await load_snapshot(session, task_id)
+    if snap is None:
+        return JSONResponse(
+            status_code=404,
+            content={"code": 404, "message": "任务不存在", "data": None},
+        )
+
+    # Self-heal: if the task stalled mid-flight in an active stage with no worker
+    # (server reload / crash / GC'd background task), re-kick it when the workspace
+    # is polled. Idempotent and debounced; never blocks the snapshot read.
+    with contextlib.suppress(Exception):
+        await resume_stalled_task(task_id)
+
+    return success_response({"snapshot": snap.model_dump()})
+
+
+@router.get("/{task_id}/events", response_model=None)
+async def list_task_events(
+    task_id: str,
+    after_sequence: int = Query(default=0, ge=0),
+    limit: int = Query(default=200, ge=1, le=500),
+    session: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    from src.db.models import Task
+    from src.workflow.events import list_events
+
+    task = await session.get(Task, task_id)
+    if task is None:
+        return JSONResponse(
+            status_code=404,
+            content={"code": 404, "message": "任务不存在", "data": None},
+        )
+    records = await list_events(session, task_id, after_sequence=after_sequence, limit=limit)
+    items = [r.to_dict() for r in records]
+    last_seq = items[-1]["sequence"] if items else after_sequence
+    return success_response({"items": items, "lastSequence": last_seq})
+
+
+@router.post("/{task_id}/pause", response_model=None)
+async def pause_task_route(
+    task_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    from src.workflow.orchestrator import pause_task
+
+    ok = await pause_task(session, task_id)
+    if not ok:
+        return JSONResponse(
+            status_code=422,
+            content={"code": 422, "message": "无法暂停任务", "data": None},
+        )
+    return success_response({"ok": True, "taskId": task_id, "currentStage": "PAUSED"})
+
+
+@router.post("/{task_id}/resume", response_model=None)
+async def resume_task_route(
+    task_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    from src.workflow.orchestrator import resume_task
+
+    ok = await resume_task(session, task_id)
+    if not ok:
+        return JSONResponse(
+            status_code=422,
+            content={"code": 422, "message": "无法恢复任务", "data": None},
+        )
+    return success_response({"ok": True, "taskId": task_id})
+
+
+@router.post("/{task_id}/cancel", response_model=None)
+async def cancel_task_route(
+    task_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    from src.workflow.orchestrator import cancel_task
+
+    ok = await cancel_task(session, task_id)
+    if not ok:
+        return JSONResponse(
+            status_code=404,
+            content={"code": 404, "message": "任务不存在", "data": None},
+        )
+    return success_response({"ok": True, "taskId": task_id, "currentStage": "CANCELLED"})
+
+
+@router.post("/{task_id}/retry", response_model=None)
+async def retry_task_route(
+    task_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    from src.workflow.orchestrator import retry_failed_stage
+
+    ok, err_msg = await retry_failed_stage(session, task_id)
+    if not ok:
+        return JSONResponse(
+            status_code=422,
+            content={"code": 422, "message": err_msg or "任务不在可重试状态", "data": None},
+        )
+    return success_response({"ok": True, "taskId": task_id, "currentStage": "INIT"})
+
+
+@router.post("/{task_id}/continue", response_model=None)
+async def continue_task_route(
+    task_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    from src.workflow.orchestrator import continue_task_generation
+
+    ok, err_msg = await continue_task_generation(session, task_id)
+    if not ok:
+        return JSONResponse(
+            status_code=422,
+            content={"code": 422, "message": err_msg or "无法继续生成", "data": None},
+        )
+    return success_response({"ok": True, "taskId": task_id})
+
+
 @router.get("/{task_id}/stream", response_model=None)
 async def stream_task(
     task_id: str,
     request: Request,
+    after_sequence: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_db),
 ) -> StreamingResponse | JSONResponse:
-    """SSE endpoint: push Agent progress events to the client.
+    """SSE endpoint: snapshot first, then replay + live workflow events.
 
-    Events: status | plan_step | slide_progress | slide_ready | error
-    Each SSE frame:
-        event: <type>\\n
-        data: <JSON>\\n\\n
-    `: keepalive\\n\\n` is sent every 15 s when idle.
-    Returns 404 JSON if the task does not exist.
+    Query ``after_sequence`` for reconnect catch-up (deduped by sequence).
     """
     from src.db.models import Task
+    from src.workflow.events import EVENT_SNAPSHOT, list_events
+    from src.workflow.orchestrator import get_task_snapshot as load_snapshot
 
     task = await session.get(Task, task_id)
     if task is None:
@@ -197,7 +332,23 @@ async def stream_task(
             content={"code": 404, "message": "任务不存在", "data": None},
         )
 
+    snapshot = await load_snapshot(session, task_id)
+    replay = await list_events(session, task_id, after_sequence=after_sequence)
+
     async def _generate() -> AsyncGenerator[str, None]:
+        if snapshot is not None:
+            snap_data = json.dumps({"snapshot": snapshot.model_dump()}, ensure_ascii=False)
+            yield f"event: {EVENT_SNAPSHOT}\ndata: {snap_data}\n\n"
+
+        seen: set[int] = set()
+        for record in replay:
+            if record.sequence in seen:
+                continue
+            seen.add(record.sequence)
+            data_str = json.dumps(record.to_dict(), ensure_ascii=False)
+            yield f"event: workflow\ndata: {data_str}\n\n"
+
+        last_seen = max(seen) if seen else after_sequence
         q = agent_service.subscribe_task_stream(task_id)
         try:
             while True:
@@ -213,7 +364,14 @@ async def stream_task(
                 if payload is None:
                     break
                 event_type = payload.get("event", "message")
-                data_str = json.dumps(payload.get("data", {}), ensure_ascii=False)
+                data = payload.get("data", {})
+                if event_type == "workflow":
+                    seq = data.get("sequence")
+                    if isinstance(seq, int) and seq <= last_seen:
+                        continue
+                    if isinstance(seq, int):
+                        last_seen = max(last_seen, seq)
+                data_str = json.dumps(data, ensure_ascii=False)
                 yield f"event: {event_type}\ndata: {data_str}\n\n"
         finally:
             agent_service.unsubscribe_task_stream(task_id, q)
@@ -310,16 +468,6 @@ async def get_evidence(
 # Outline routes (T-011)
 # ---------------------------------------------------------------------------
 
-# Statuses that indicate the outline has been confirmed and is immutable
-_CONFIRMED_STATUSES = {
-    "slide_planning",
-    "asset_matching",
-    "generating_html",
-    "verifying",
-    "completed",
-    "regenerating",
-}
-
 
 @router.get("/{task_id}/outline", response_model=None)
 async def get_outline(
@@ -376,7 +524,7 @@ async def update_outline(
             status_code=404,
             content={"code": 404, "message": "任务不存在", "data": None},
         )
-    if task.status in _CONFIRMED_STATUSES:
+    if is_outline_locked(task_stage(task)):
         return JSONResponse(
             status_code=409,
             content={"code": 409, "message": "大纲已确认，不可编辑", "data": None},
@@ -406,55 +554,152 @@ async def confirm_outline(
     task_id: str,
     session: AsyncSession = Depends(get_db),
 ) -> APIResponse[OutlineConfirmData] | JSONResponse:
-    """Confirm the outline — the only user gate that triggers slide generation.
+    """Confirm outline — schedules theme node only (no batch slide generation)."""
+    result = await confirmation_service.confirm_outline(session, task_id)
+    if not result.ok:
+        return JSONResponse(
+            status_code=422,
+            content={"code": 422, "message": result.message, "data": None},
+        )
+    confirmed_at = datetime.now(UTC).isoformat()
+    legacy = legacy_status_for_stage(TaskStage.OUTLINE_CONFIRMED)
+    return success_response(
+        OutlineConfirmData(
+            status=legacy,
+            ui_step=4,
+            confirmed_at=confirmed_at,
+        )
+    )
 
-    Validates outline is non-empty, transitions task.status → slide_planning,
-    and starts the background slide generation pipeline.
-    Returns 422 when outline is empty, 409 when already confirmed.
-    """
-    from sqlalchemy import func, select, update
 
-    from src.db.models import OutlinePage, Task
+@router.get("/{task_id}/clarification", response_model=None)
+async def get_clarification_form(
+    task_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    from src.db.models import Task
+    from src.services.pipeline.clarify import load_clarification_form
+    from src.workflow.artifact_store import load_artifact
+    from src.workflow.clarify_scoring import build_requirement_summary
+    from src.workflow.schemas.artifacts import ClarificationForm, TaskBrief
 
     task = await session.get(Task, task_id)
     if task is None:
-        return JSONResponse(
-            status_code=404,
-            content={"code": 404, "message": "任务不存在", "data": None},
-        )
-    if task.status in _CONFIRMED_STATUSES:
-        return JSONResponse(
-            status_code=409,
-            content={"code": 409, "message": "大纲已确认", "data": None},
-        )
+        return JSONResponse(status_code=404, content={"code": 404, "message": "任务不存在", "data": None})
 
-    # Validate outline is non-empty
-    count_result = await session.execute(
-        select(func.count()).select_from(OutlinePage).where(OutlinePage.task_id == task_id)
-    )
-    page_count = count_result.scalar_one()
-    if page_count == 0:
-        return JSONResponse(
-            status_code=422,
-            content={"code": 422, "message": "大纲为空，无法确认", "data": None},
-        )
+    form = await load_clarification_form(session, task_id)
+    brief = await load_artifact(session, task_id, "brief", version=0, model=TaskBrief)
+    if form is None and brief is not None:
+        from src.services.pipeline.clarify import ensure_guide_mode_on_form
+        from src.workflow.clarify_scoring import build_requirement_summary
+        from src.workflow.schemas.artifacts import RequirementSummaryItem
 
-    # Transition task status
-    confirmed_at = datetime.now(UTC).isoformat()
-    await session.execute(
-        update(Task).where(Task.id == task_id).values(status="slide_planning")
-    )
-    await session.commit()
-
-    # Launch background slide generation
-    slide_service.start_slide_generation(task_id)
+        summary = [RequirementSummaryItem.model_validate(x) for x in build_requirement_summary(brief)]
+        form = ClarificationForm(summary=summary, skipped=True)
+        form = await ensure_guide_mode_on_form(session, task_id, form)
+    if form is None:
+        return JSONResponse(status_code=404, content={"code": 404, "message": "澄清表单不存在", "data": None})
 
     return success_response(
-        OutlineConfirmData(
-            status="slide_planning",
-            ui_step=5,
-            confirmed_at=confirmed_at,
+        {
+            "form": form.model_dump(by_alias=True),
+            "brief": brief.model_dump(by_alias=True) if brief else None,
+        }
+    )
+
+
+@router.put("/{task_id}/brief", response_model=None)
+async def update_task_brief(
+    task_id: str,
+    body: SubmitClarificationRequest,
+    session: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    from src.db.models import Task
+    from src.services.pipeline.clarify import apply_clarification_answers
+
+    task = await session.get(Task, task_id)
+    if task is None:
+        return JSONResponse(status_code=404, content={"code": 404, "message": "任务不存在", "data": None})
+
+    brief = await apply_clarification_answers(session, task_id, body.answers)
+    await session.commit()
+    return success_response({"ok": True, "brief": brief.model_dump(by_alias=True)})
+
+
+@router.post("/{task_id}/clarification/submit", response_model=None)
+async def submit_clarification(
+    task_id: str,
+    body: SubmitClarificationRequest,
+    session: AsyncSession = Depends(get_db),
+) -> APIResponse[ConfirmActionResponse] | JSONResponse:
+    result = await confirmation_service.submit_clarification(
+        session, task_id, body.answers, submit_mode=body.submit_mode or "manual"
+    )
+    if not result.ok:
+        return JSONResponse(status_code=422, content={"code": 422, "message": result.message, "data": None})
+    return success_response(
+        ConfirmActionResponse(
+            ok=True,
+            taskId=task_id,
+            currentStage=result.current_stage,
+            idempotent=result.idempotent,
+            message=result.message,
         )
+    )
+
+
+@router.post("/{task_id}/requirements/confirm", response_model=None)
+async def confirm_requirements(
+    task_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> APIResponse[ConfirmActionResponse] | JSONResponse:
+    result = await confirmation_service.confirm_requirements(session, task_id)
+    if not result.ok:
+        return JSONResponse(status_code=422, content={"code": 422, "message": result.message, "data": None})
+    return success_response(
+        ConfirmActionResponse(ok=True, taskId=task_id, currentStage=result.current_stage, idempotent=result.idempotent)
+    )
+
+
+@router.put("/{task_id}/outline/deck", response_model=None)
+async def update_outline_deck(
+    task_id: str,
+    body: UpdateOutlineRequest,
+    session: AsyncSession = Depends(get_db),
+) -> APIResponse[ConfirmActionResponse] | JSONResponse:
+    result = await confirmation_service.update_outline_deck(session, task_id, body.outline)
+    if not result.ok:
+        return JSONResponse(status_code=409, content={"code": 409, "message": result.message, "data": None})
+    return success_response(
+        ConfirmActionResponse(ok=True, taskId=task_id, currentStage=result.current_stage, message=result.message)
+    )
+
+
+@router.post("/{task_id}/theme/confirm", response_model=None)
+async def confirm_theme(
+    task_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> APIResponse[ConfirmActionResponse] | JSONResponse:
+    result = await confirmation_service.confirm_theme(session, task_id)
+    if not result.ok:
+        status = 409 if result.idempotent else 422
+        return JSONResponse(status_code=status, content={"code": status, "message": result.message, "data": None})
+    return success_response(
+        ConfirmActionResponse(ok=True, taskId=task_id, currentStage=result.current_stage, idempotent=result.idempotent)
+    )
+
+
+@router.put("/{task_id}/theme", response_model=None)
+async def update_theme(
+    task_id: str,
+    body: UpdateThemeRequest,
+    session: AsyncSession = Depends(get_db),
+) -> APIResponse[ConfirmActionResponse] | JSONResponse:
+    result = await confirmation_service.update_theme_deck(session, task_id, body.theme)
+    if not result.ok:
+        return JSONResponse(status_code=409, content={"code": 409, "message": result.message, "data": None})
+    return success_response(
+        ConfirmActionResponse(ok=True, taskId=task_id, currentStage=result.current_stage, message=result.message)
     )
 
 
@@ -541,8 +786,6 @@ async def regenerate_slide(
     Starts the background regeneration pipeline and immediately returns
     {index, status: regenerating, ui_step: 5}.
     """
-    from sqlalchemy import update
-
     from src.db.models import Task
 
     task = await session.get(Task, task_id)
@@ -552,19 +795,17 @@ async def regenerate_slide(
             content={"code": 404, "message": "任务不存在", "data": None},
         )
 
-    # Transition to regenerating
-    await session.execute(
-        update(Task).where(Task.id == task_id).values(status="regenerating")
-    )
-    await session.commit()
+    result = await transition_task(session, task_id, TaskStage.EDITING)
+    if not result.ok:
+        return JSONResponse(status_code=422, content=result.to_error_dict())
 
-    # Launch background regen
     slide_service.start_slide_regeneration(task_id, index, body.instruction)
 
+    legacy = legacy_status_for_stage(TaskStage.EDITING)
     return success_response(
         SlideRegenerateData(
             index=index,
-            status="regenerating",
+            status=legacy,
             ui_step=5,
         )
     )

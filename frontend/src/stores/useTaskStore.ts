@@ -44,6 +44,7 @@ export const useTaskStore = create<TaskStore>((set, get) => ({
           title: res.data.title,
           scene_type: res.data.scene_type,
           status: res.data.status,
+          current_stage: res.data.current_stage,
           ui_step: res.data.ui_step,
           page_count: res.data.page_count,
           slide_count: 0,

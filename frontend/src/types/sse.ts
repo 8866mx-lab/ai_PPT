@@ -1,10 +1,19 @@
-import type { TaskStatus, UiStep } from './task'
+import type { TaskStatus, UiStep, TaskStage } from './task'
 import type { VerifyStatus } from './task'
 
-export type SseEventType = 'status' | 'plan_step' | 'slide_progress' | 'slide_ready' | 'error'
+export type SseEventType =
+  | 'status'
+  | 'plan_step'
+  | 'slide_progress'
+  | 'slide_ready'
+  | 'error'
+  | 'agent_error'
+  | 'task.snapshot'
+  | 'workflow'
 
 export interface SseStatusData {
   status: TaskStatus
+  current_stage?: TaskStage
   ui_step: UiStep
   message: string
 }

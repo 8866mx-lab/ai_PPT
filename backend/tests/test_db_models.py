@@ -22,6 +22,7 @@ async def test_models_define_expected_tables(test_engine: AsyncEngine) -> None:
         "evidence_sources",
         "uploaded_files",
         "plan_steps",
+        "task_artifacts",
         "settings",
     }
     assert expected.issubset(set(table_names))

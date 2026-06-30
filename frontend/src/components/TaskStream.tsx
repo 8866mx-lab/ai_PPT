@@ -1,54 +1,36 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Tree, Button, Input, message } from 'antd'
 import type { DataNode, TreeProps } from 'antd/es/tree'
-import type { TaskListItem, TaskStatus, OutlinePage, EvidenceSource } from '@/types'
+import type { TaskListItem, OutlinePage } from '@/types'
+import { parseTaskStage } from '@/types'
 import { useWorkspaceStore } from '@/stores/useWorkspaceStore'
 import { sendMessage } from '@/services/messageService'
 import { uploadFile } from '@/services/fileService'
-import { confirmOutline, updateOutline } from '@/services/outlineService'
+import { updateOutline, confirmOutline } from '@/services/outlineService'
 import { regenerateSlide } from '@/services/slideService'
 import { getMessages } from '@/services/messageService'
+import { pauseTask, resumeTask } from '@/services/workflowService'
+import ConfirmationCard from './ConfirmationCard'
+import ClarificationHistory from './ClarificationHistory'
+import ClarificationTraceList from './ClarificationTraceList'
+import AgentTimeline from './agent-timeline/AgentTimeline'
+import type { AgentTimelineInput } from './agent-timeline/AgentTimeline.types'
+import {
+  confirmationKindFromSnapshot,
+  isGeneratingStage,
+  isTaskRunningStage,
+  shouldShowClarificationHistory,
+  shouldShowFailureControlCard,
+  shouldShowGateControlCard,
+} from '@/utils/stageMapping'
+import { isGuideModeStage } from '@/utils/previewPanel'
+import {
+  canRegenerateSlideFromChat,
+  inputPlaceholderForStage,
+  shouldStickStreamToBottom,
+} from '@/utils/agentStageCards'
+import { isNearStreamBottom, scrollStreamToBottom } from '@/utils/streamScroll'
 import styles from './TaskStream.module.css'
-
-const GENERATING_STATUSES: TaskStatus[] = [
-  'slide_planning',
-  'asset_matching',
-  'generating_html',
-  'verifying',
-  'regenerating',
-]
-
-const AGENT_STAGES: Array<{ status: TaskStatus; label: string }> = [
-  { status: 'understanding', label: '理解' },
-  { status: 'clarifying', label: '澄清' },
-  { status: 'planning', label: '规划' },
-  { status: 'collecting', label: '素材收集' },
-  { status: 'summarizing', label: '证据归纳' },
-  { status: 'outlining', label: '大纲' },
-]
-
-const POST_AGENT_STATUSES: TaskStatus[] = [
-  ...GENERATING_STATUSES,
-  'completed',
-  'failed',
-]
-
-type StageState = 'pending' | 'running' | 'done'
-
-function getStageState(stage: TaskStatus, current: TaskStatus): StageState {
-  if (POST_AGENT_STATUSES.includes(current)) return 'done'
-  if (current === 'created') return 'pending'
-
-  const stages = AGENT_STAGES.map((s) => s.status)
-  const stageIdx = stages.indexOf(stage)
-  const currentStageIdx =
-    current === 'awaiting_outline_confirm' ? stages.indexOf('outlining') : stages.indexOf(current)
-
-  if (currentStageIdx < 0 || stageIdx < 0) return 'pending'
-  if (stageIdx < currentStageIdx) return 'done'
-  if (stageIdx === currentStageIdx) return 'running'
-  return 'pending'
-}
 
 const OUTLINE_CONFIRMED_MSG = '大纲已确认，不可编辑'
 
@@ -89,10 +71,6 @@ function outlineToTreeData(pages: OutlinePage[]): DataNode[] {
   }))
 }
 
-function isSearchSkippedSource(source: EvidenceSource): boolean {
-  return source.title === '联网检索已跳过' || source.title.includes('检索已跳过')
-}
-
 const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onRefreshTask }) => {
   const {
     messages,
@@ -100,41 +78,150 @@ const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onR
     evidence,
     outlinePages,
     uploadedFiles,
-    currentSlideIndex,
     loading,
     loadWorkspace,
     taskDetail,
     streamMessage,
+    snapshot,
+    pageStatuses,
+    submittingAction,
+    clarifyTraceStream,
+    clarifyTraceElapsedMs,
+    clarifyError,
+    clearClarifyError,
+    workflowEvents,
+    slides,
+    refreshWorkflowArtifacts,
+    workspaceLoadError,
+    setSubmittingAction,
   } = useWorkspaceStore()
+
+  const currentStage = snapshot?.current_stage ?? task?.current_stage ?? 'INIT'
+  const parsedCurrentStage = parseTaskStage(currentStage)
+  const confirmationKind = confirmationKindFromSnapshot(snapshot)
 
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
-  const [confirming, setConfirming] = useState(false)
+  const [pauseBusy, setPauseBusy] = useState(false)
   const [savingOutline, setSavingOutline] = useState(false)
   const [localPages, setLocalPages] = useState<OutlinePage[]>([])
   const [treeData, setTreeData] = useState<DataNode[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const streamEndRef = useRef<HTMLDivElement>(null)
+  const streamRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
+  const programmaticScrollRef = useRef(false)
+  const outlineFetchKeyRef = useRef<string | null>(null)
+  const lastScrollHeightRef = useRef(0)
 
   useEffect(() => {
     setLocalPages(outlinePages)
     setTreeData(outlineToTreeData(outlinePages))
   }, [outlinePages])
 
-  const isWorkflowActive =
-    task != null && task.status !== 'created' && !['completed', 'failed'].includes(task.status)
+  const autoScrollEnabled = shouldStickStreamToBottom(currentStage, confirmationKind)
 
   useEffect(() => {
-    if (!isWorkflowActive) return
-    streamEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, planSteps, evidence, outlinePages, streamMessage, isWorkflowActive])
+    stickToBottomRef.current = true
+    lastScrollHeightRef.current = 0
+  }, [taskId])
 
-  const isGenerating = task ? GENERATING_STATUSES.includes(task.status) : false
-  const showConfirmBtn = task?.status === 'awaiting_outline_confirm'
-  const showAgentStages = task != null && task.status !== 'created'
+  useEffect(() => {
+    const el = streamRef.current
+    if (!el) return
+    const onScroll = () => {
+      if (programmaticScrollRef.current) return
+      stickToBottomRef.current = isNearStreamBottom(el)
+    }
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0) stickToBottomRef.current = false
+    }
+    el.addEventListener('scroll', onScroll, { passive: true })
+    el.addEventListener('wheel', onWheel, { passive: true })
+    return () => {
+      el.removeEventListener('scroll', onScroll)
+      el.removeEventListener('wheel', onWheel)
+    }
+  }, [taskId])
+
+  useEffect(() => {
+    if (!autoScrollEnabled) return
+    const el = streamRef.current
+    if (!el || !stickToBottomRef.current) return
+
+    if (el.scrollHeight > lastScrollHeightRef.current || lastScrollHeightRef.current === 0) {
+      scrollStreamToBottom(el, programmaticScrollRef)
+      lastScrollHeightRef.current = el.scrollHeight
+    }
+  }, [messages, streamMessage, workflowEvents.length, planSteps, evidence, outlinePages, autoScrollEnabled])
+
+  const isGenerating = isGeneratingStage(currentStage)
+  const isRunning = isTaskRunningStage(currentStage, confirmationKind)
+  const isPaused = parsedCurrentStage === 'PAUSED'
+  const inClarifyPipeline = ['INTENT_PARSED', 'CLARIFYING'].includes(parsedCurrentStage)
+  const inGuideMode = isGuideModeStage(currentStage, confirmationKind)
+  const showOutlineEditor = confirmationKind === 'outline'
+  const showInlineTrace =
+    inClarifyPipeline &&
+    confirmationKind !== 'clarification' &&
+    clarifyTraceStream.length > 0
+
+  const showClarificationHistory = shouldShowClarificationHistory(snapshot, confirmationKind)
+  const showFailureControlCard = shouldShowFailureControlCard(currentStage)
+  const showGateControlCard = shouldShowGateControlCard(currentStage, confirmationKind)
+  const showOutlineReadOnly =
+    outlinePages.length > 0 &&
+    confirmationKind !== 'outline' &&
+    (showFailureControlCard ||
+      ['OUTLINE_CONFIRMED', 'THEME_DRAFTED', 'STYLE_CONFIRMED', 'SLIDE_PLANNING', 'CONTENT_GENERATING', 'ASSET_GENERATING', 'HTML_RENDERING', 'VERIFYING', 'PREVIEW_READY', 'DONE'].includes(
+        parsedCurrentStage
+      ))
+
+  useEffect(() => {
+    outlineFetchKeyRef.current = null
+  }, [taskId])
+
+  useEffect(() => {
+    if (!taskId || confirmationKind !== 'outline') return
+    if (outlinePages.length > 0) return
+    const fetchKey = `${taskId}:outline`
+    if (outlineFetchKeyRef.current === fetchKey) return
+    outlineFetchKeyRef.current = fetchKey
+    void refreshWorkflowArtifacts(taskId)
+  }, [taskId, confirmationKind, outlinePages.length, refreshWorkflowArtifacts])
+
+  const timelineInput = useMemo<AgentTimelineInput>(
+    () => ({
+      workflowEvents,
+      planSteps,
+      snapshot,
+      evidence,
+      slides,
+      pageStatuses,
+      outlinePageCount: outlinePages.length,
+      currentStage,
+      streamMessage,
+    }),
+    [
+      workflowEvents,
+      planSteps,
+      snapshot,
+      evidence,
+      pageStatuses,
+      currentStage,
+      streamMessage,
+      slides,
+      outlinePages.length,
+    ]
+  )
+
+  useEffect(() => {
+    if (!clarifyError) return
+    message.error(clarifyError)
+    clearClarifyError()
+  }, [clarifyError, clearClarifyError])
 
   const handleSend = useCallback(async () => {
-    if (!taskId || !input.trim() || sending || isGenerating) return
+    if (!taskId || !input.trim() || sending || isRunning) return
     const content = input.trim()
     setSending(true)
     try {
@@ -151,19 +238,23 @@ const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onR
         onRefreshTask()
 
         const slideIndex = parseSlideIndexFromInstruction(content)
-        if (task?.status === 'completed' && slideIndex != null) {
+        if (canRegenerateSlideFromChat(currentStage) && slideIndex != null) {
           const regRes = await regenerateSlide(taskId, slideIndex, content)
           if (regRes.code === 200) {
             useWorkspaceStore.setState({ currentSlideIndex: slideIndex })
             if (task) {
-              onTaskUpdate({ ...task, status: 'regenerating', ui_step: 5 })
+              onTaskUpdate({
+                ...task,
+                status: 'regenerating',
+                ui_step: 5,
+                current_stage: 'EDITING',
+              })
             }
           } else {
             message.error(regRes.message)
           }
         }
-
-        void loadWorkspace(taskId)
+        // SSE events will drive snapshot/stage updates; no loadWorkspace here to avoid race
       } else {
         message.error(res.message)
       }
@@ -172,7 +263,43 @@ const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onR
     } finally {
       setSending(false)
     }
-  }, [taskId, input, sending, isGenerating, task, onTaskUpdate, onRefreshTask, loadWorkspace])
+  }, [taskId, input, sending, isRunning, currentStage, task, onTaskUpdate, onRefreshTask, loadWorkspace])
+
+  const handlePause = useCallback(async () => {
+    if (!taskId || pauseBusy) return
+    setPauseBusy(true)
+    try {
+      const res = await pauseTask(taskId)
+      if (res.code === 200) {
+        onRefreshTask()
+        void loadWorkspace(taskId)
+      } else {
+        message.error(res.message || '暂停失败')
+      }
+    } catch {
+      message.error('暂停失败')
+    } finally {
+      setPauseBusy(false)
+    }
+  }, [taskId, pauseBusy, onRefreshTask, loadWorkspace])
+
+  const handleResume = useCallback(async () => {
+    if (!taskId || pauseBusy) return
+    setPauseBusy(true)
+    try {
+      const res = await resumeTask(taskId)
+      if (res.code === 200) {
+        onRefreshTask()
+        void loadWorkspace(taskId)
+      } else {
+        message.error(res.message || '继续失败')
+      }
+    } catch {
+      message.error('继续失败')
+    } finally {
+      setPauseBusy(false)
+    }
+  }, [taskId, pauseBusy, onRefreshTask, loadWorkspace])
 
   const handleFileChange = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -192,31 +319,6 @@ const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onR
     },
     [taskId, loadWorkspace]
   )
-
-  const handleConfirmOutline = useCallback(async () => {
-    if (!taskId || confirming) return
-    setConfirming(true)
-    try {
-      const res = await confirmOutline(taskId)
-      if (res.code === 200) {
-        if (task) {
-          onTaskUpdate({
-            ...task,
-            status: 'slide_planning',
-            ui_step: 5,
-          })
-        }
-        onRefreshTask()
-        void loadWorkspace(taskId)
-      } else {
-        message.error(res.message)
-      }
-    } catch {
-      message.error('确认失败')
-    } finally {
-      setConfirming(false)
-    }
-  }, [taskId, confirming, task, onTaskUpdate, onRefreshTask, loadWorkspace])
 
   const persistOutline = useCallback(
     async (pages: OutlinePage[]): Promise<boolean> => {
@@ -249,6 +351,24 @@ const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onR
       setSavingOutline(false)
     }
   }, [taskId, savingOutline, localPages, persistOutline])
+
+  const handleConfirmOutline = useCallback(async () => {
+    if (!taskId || submittingAction) return
+    setSubmittingAction('outline-confirm')
+    try {
+      const res = await confirmOutline(taskId)
+      if (res.code === 200) {
+        void loadWorkspace(taskId)
+        onRefreshTask()
+      } else {
+        message.error(res.message)
+      }
+    } catch {
+      message.error('确认大纲失败')
+    } finally {
+      setSubmittingAction(null)
+    }
+  }, [taskId, submittingAction, setSubmittingAction, loadWorkspace, onRefreshTask])
 
   const handleOutlineEditBlocked = useCallback(() => {
     message.warning(OUTLINE_CONFIRMED_MSG)
@@ -331,270 +451,102 @@ const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onR
     </div>
   )
 
-  const getPlaceholder = () => {
-    if (isGenerating) return '生成中，请稍候…'
-    if (task?.status === 'awaiting_outline_confirm')
-      return '可在此修改大纲要求，如「第 6 页改为国内框架对比」'
-    if (task?.status === 'completed')
-      return '描述一下需要在幻灯片中修改、添加或改进的内容…'
-    return '描述你的 PPT 主题、受众和页数要求…'
-  }
+  const getPlaceholder = () =>
+    isRunning
+      ? '任务正在生成中，请稍候…'
+      : inputPlaceholderForStage(currentStage, isGenerating)
 
-  const renderStageStatusBadge = (state: StageState) => (
-    <span className={styles.stageStatus}>
-      <span
-        className={`${styles.checkDot} ${
-          state === 'done'
-            ? styles.checkDotDone
-            : state === 'running'
-              ? styles.checkDotRunning
-              : ''
-        }`}
-      />
-      {state === 'done' ? '已完成' : state === 'running' ? '进行中' : '等待中'}
-    </span>
-  )
-
-  const renderStageCardContent = (stage: TaskStatus, state: StageState) => {
-    if (!task) return null
-
-    if (stage === 'understanding') {
-      const sceneLabel =
-        task.scene_type === 'course_lecture'
-          ? '课程讲义'
-          : task.scene_type === 'work_report'
-            ? '工作汇报'
-            : '通用'
-      return (
-        <p>
-          场景识别：<strong>{sceneLabel}</strong>
-          {taskDetail?.audience ? ` · 受众：${taskDetail.audience}` : ''}
-          {task.page_count ? ` · 建议页数：${task.page_count} 页` : ''}
-          {taskDetail?.style ? ` · 风格：${taskDetail.style}` : ''}
-        </p>
-      )
-    }
-
-    if (stage === 'clarifying') {
-      return <p>{streamMessage || (state === 'done' ? '需求细节已澄清' : '正在澄清需求细节…')}</p>
-    }
-
-    if (stage === 'planning') {
-      if (planSteps.length === 0) {
-        return <p>{streamMessage || '正在规划任务步骤…'}</p>
-      }
-      return (
-        <ul className={styles.checklist}>
-          {planSteps.map((step) => (
-            <li key={step.id}>
-              <span
-                className={`${styles.checkDot} ${
-                  step.status === 'done'
-                    ? styles.checkDotDone
-                    : step.status === 'running'
-                      ? styles.checkDotRunning
-                      : ''
-                }`}
-              />
-              {step.name}
-            </li>
-          ))}
-        </ul>
-      )
-    }
-
-    if (stage === 'collecting') {
-      return <p>{streamMessage || (state === 'done' ? '素材收集完成' : '正在联网检索素材…')}</p>
-    }
-
-    if (stage === 'summarizing') {
-      if (evidence && (evidence.summary_points.length > 0 || evidence.sources.length > 0)) {
-        const searchSkipped = evidence.sources.some(isSearchSkippedSource)
-        const displaySources = evidence.sources.filter((s) => !isSearchSkippedSource(s))
-        return (
-          <>
-            {searchSkipped && <p className={styles.skipNotice}>跳过联网检索</p>}
-            {evidence.summary_points.length > 0 && (
-              <ul>
-                {evidence.summary_points.map((pt, i) => (
-                  <li key={i}>
-                    {pt.text}
-                    {pt.source ? `（来源：${pt.source}）` : ''}
-                  </li>
-                ))}
-              </ul>
-            )}
-            {displaySources.length > 0 && (
-              <ul className={styles.sourceList}>
-                {displaySources.map((src) => (
-                  <li key={src.id}>
-                    {src.source_url ? (
-                      <a href={src.source_url} target="_blank" rel="noopener noreferrer">
-                        {src.title}
-                      </a>
-                    ) : (
-                      src.title
-                    )}
-                    {src.summary ? `：${src.summary}` : ''}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </>
-        )
-      }
-      return <p>{streamMessage || '正在归纳证据要点…'}</p>
-    }
-
-    if (stage === 'outlining') {
-      if (outlinePages.length === 0) {
-        return <p>{streamMessage || '正在生成大纲…'}</p>
-      }
-      return (
-        <>
-          <div className={styles.outlineTreeWrap}>
-            <Tree
-              draggable={showConfirmBtn}
-              blockNode
-              treeData={treeData}
-              onDrop={showConfirmBtn ? handleTreeDrop : undefined}
-              titleRender={(node) => {
-                const page = localPages.find((p) => p.id === node.key)
-                if (!page) return null
-                return (
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      justifyContent: 'space-between',
-                      width: '100%',
-                    }}
-                  >
-                    {renderOutlinePageRow(page, showConfirmBtn)}
-                    {showConfirmBtn && (
-                      <Button
-                        type="text"
-                        size="small"
-                        danger
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleRemovePage(String(node.key))
-                        }}
-                      >
-                        删除
-                      </Button>
-                    )}
-                  </div>
-                )
-              }}
-            />
-          </div>
-          {showConfirmBtn && (
-            <>
-              <Button type="link" onClick={() => void handleAddPage()} style={{ padding: 0, marginTop: 8 }}>
-                + 添加页面
-              </Button>
-              <Button
-                className={styles.saveOutlineBtn}
-                loading={savingOutline}
-                onClick={() => void handleSaveOutline()}
-              >
-                保存修改
-              </Button>
-              <Button
-                type="primary"
-                className={styles.confirmBtn}
-                loading={confirming}
-                onClick={() => void handleConfirmOutline()}
-              >
-                确认大纲，开始生成
-              </Button>
-            </>
-          )}
-        </>
-      )
-    }
-
-    return null
-  }
-
-  const renderAgentStageCards = () => {
-    if (!showAgentStages || !task) return null
-
-    return AGENT_STAGES.map(({ status, label }) => {
-      const state = getStageState(status, task.status)
-      if (state === 'pending') return null
-
-      const isOutlineActive = status === 'outlining' && task.status === 'awaiting_outline_confirm'
-
-      return (
-        <div
-          key={status}
-          className={`${styles.card} ${state === 'running' || isOutlineActive ? styles.cardActive : ''}`}
-        >
-          <div className={styles.cardHeader}>
-            <div className={styles.cardLabel}>
-              {status === 'outlining' && isOutlineActive ? '大纲 · 待确认' : label}
-            </div>
-            {renderStageStatusBadge(state)}
-          </div>
-          {renderStageCardContent(status, state)}
-        </div>
-      )
-    })
-  }
-
-  const renderGeneratingCard = () => {
-    if (!task) return null
-
-    if (task.status === 'completed') {
-      return (
-        <div className={styles.card}>
-          <div className={styles.cardHeader}>
-            <div className={styles.cardLabel}>逐页生成</div>
-            {renderStageStatusBadge('done')}
-          </div>
-          <p>{task.page_count} 页幻灯片已全部生成并通过 Verifier 校验。</p>
-        </div>
-      )
-    }
-
-    if (!isGenerating) return null
-
-    const total = task.page_count
-    const current = currentSlideIndex ?? 1
-    const progress = Math.round(((current - 1) / total) * 100 + 30)
+  const renderOutlineReadOnly = () => {
+    if (!showOutlineReadOnly) return null
     return (
-      <div className={`${styles.card} ${styles.cardActive}`}>
-        <div className={styles.cardHeader}>
-          <div className={styles.cardLabel}>逐页生成 · 第 {current} / {total} 页</div>
-          {renderStageStatusBadge('running')}
+      <div className={styles.card}>
+        <div className={styles.cardLabel}>大纲 · 已生成</div>
+        <div className={styles.outlineTreeWrap}>
+          <Tree
+            blockNode
+            selectable={false}
+            treeData={treeData}
+            titleRender={(node) => {
+              const page = localPages.find((p) => p.id === node.key)
+              if (!page) return null
+              return renderOutlinePageRow(page, false)
+            }}
+          />
         </div>
-        <p><strong>{outlinePages[current - 1]?.title ?? `第 ${current} 页`}</strong></p>
-        <ul className={styles.checklist} style={{ marginTop: 8 }}>
-          <li><span className={`${styles.checkDot} ${styles.checkDotDone}`} />Slide Planner 拆解完成</li>
-          <li><span className={`${styles.checkDot} ${styles.checkDotDone}`} />配图生成完成</li>
-          <li><span className={`${styles.checkDot} ${styles.checkDotRunning}`} />HTML 代码生成中…</li>
-          <li><span className={styles.checkDot} />Verifier 校验</li>
-        </ul>
-        <div className={styles.progressBar}>
-          <div className={styles.progressFill} style={{ width: `${Math.min(progress, 95)}%` }} />
-        </div>
-        <p style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 8 }}>
-          已完成 {Math.max(0, current - 1)} 页 · 当前第 {current} 页
-        </p>
       </div>
     )
   }
 
-  const renderOutlineConfirmedCard = () => {
-    if (!isGenerating && task?.status !== 'completed') return null
-    const confirmedMsg = messages.find((m) => m.role === 'assistant' && m.content.includes('确认'))
-    if (!confirmedMsg || task?.status === 'completed') return null
+  const renderOutlineEditor = () => {
+    if (!showOutlineEditor) return null
+    if (outlinePages.length === 0) {
+      return (
+        <div className={`${styles.card} ${styles.cardActive}`}>
+          <div className={styles.cardLabel}>大纲 · 待确认</div>
+          <div className={styles.streamEmpty}>正在加载大纲…</div>
+          <Button type="link" onClick={() => taskId && void refreshWorkflowArtifacts(taskId)}>
+            重新加载
+          </Button>
+        </div>
+      )
+    }
     return (
-      <div className={styles.card}>
-        <div className={styles.cardLabel}>大纲已确认</div>
-        <p>{confirmedMsg.content}</p>
+      <div className={`${styles.card} ${styles.cardActive}`}>
+        <div className={styles.cardLabel}>大纲 · 待确认</div>
+        <div className={styles.outlineTreeWrap}>
+          <Tree
+            draggable
+            blockNode
+            treeData={treeData}
+            onDrop={handleTreeDrop}
+            titleRender={(node) => {
+              const page = localPages.find((p) => p.id === node.key)
+              if (!page) return null
+              return (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    justifyContent: 'space-between',
+                    width: '100%',
+                  }}
+                >
+                  {renderOutlinePageRow(page, true)}
+                  <Button
+                    type="text"
+                    size="small"
+                    danger
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void handleRemovePage(String(node.key))
+                    }}
+                  >
+                    删除
+                  </Button>
+                </div>
+              )
+            }}
+          />
+        </div>
+        <Button type="link" onClick={() => void handleAddPage()} style={{ padding: 0, marginTop: 8 }}>
+          + 添加页面
+        </Button>
+        <Button
+          className={styles.saveOutlineBtn}
+          loading={savingOutline}
+          onClick={() => void handleSaveOutline()}
+        >
+          保存修改
+        </Button>
+        <Button
+          type="primary"
+          className={styles.confirmBtn}
+          loading={submittingAction === 'outline-confirm'}
+          disabled={!!submittingAction || savingOutline}
+          onClick={() => void handleConfirmOutline()}
+        >
+          确认大纲，继续生成
+        </Button>
       </div>
     )
   }
@@ -602,33 +554,74 @@ const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onR
   if (!taskId) {
     return (
       <section className={styles.stream}>
-        <div className={styles.streamEmpty}>等待输入…</div>
+        <div className={styles.streamEmpty}>选择左侧任务或点击「新建任务」开始</div>
       </section>
     )
   }
 
   return (
     <div className={styles.streamColumn}>
-      <div className={styles.stream}>
+      <div className={styles.stream} ref={streamRef}>
         {loading && messages.length === 0 ? (
           <div className={styles.streamEmpty}>加载中…</div>
-        ) : messages.length === 0 && task?.status === 'created' ? (
-          <div className={styles.streamEmpty}>等待输入…</div>
         ) : null}
 
-        {messages.map((msg) =>
-          msg.role === 'user' ? (
-            <div key={msg.id} className={styles.bubbleUser}>{msg.content}</div>
+        {!loading && workspaceLoadError ? (
+          <div className={styles.streamEmpty}>
+            {workspaceLoadError}
+            <Button type="link" onClick={() => void loadWorkspace(taskId)}>
+              重试
+            </Button>
+          </div>
+        ) : null}
+
+        {messages.map((msg) => {
+          if ((inClarifyPipeline || inGuideMode) && msg.role === 'assistant') return null
+          return msg.role === 'user' ? (
+            <div key={msg.id} className={styles.bubbleUser}>
+              {msg.content}
+            </div>
           ) : (
-            <div key={msg.id} className={styles.bubbleAssistant}>{msg.content}</div>
+            <div key={msg.id} className={styles.bubbleAssistant}>
+              {msg.content}
+            </div>
           )
-        )}
+        })}
 
-        {renderAgentStageCards()}
+        {showInlineTrace ? (
+          <ClarificationTraceList
+            events={clarifyTraceStream}
+            elapsedMs={clarifyTraceElapsedMs ?? undefined}
+          />
+        ) : null}
 
-        {renderOutlineConfirmedCard()}
-        {renderGeneratingCard()}
-        <div ref={streamEndRef} />
+        {taskId && showGateControlCard ? (
+          <ConfirmationCard
+            taskId={taskId}
+            kind={confirmationKind}
+            snapshot={snapshot}
+            taskDetail={taskDetail}
+            onRefresh={onRefreshTask}
+          />
+        ) : null}
+
+        {taskId && showClarificationHistory ? <ClarificationHistory taskId={taskId} /> : null}
+
+        <AgentTimeline input={timelineInput} hideDuringClarify={inGuideMode || inClarifyPipeline} />
+
+        {renderOutlineEditor()}
+
+        {renderOutlineReadOnly()}
+
+        {taskId && showFailureControlCard ? (
+          <ConfirmationCard
+            taskId={taskId}
+            kind={confirmationKind}
+            snapshot={snapshot}
+            taskDetail={taskDetail}
+            onRefresh={onRefreshTask}
+          />
+        ) : null}
       </div>
 
       {uploadedFiles.length > 0 && (
@@ -648,7 +641,7 @@ const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onR
             title="上传附件"
             aria-label="上传附件"
             onClick={() => fileInputRef.current?.click()}
-            disabled={isGenerating}
+            disabled={isRunning || !!submittingAction}
           >
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" />
@@ -666,8 +659,8 @@ const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onR
             placeholder={getPlaceholder()}
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            disabled={isGenerating}
-            style={isGenerating ? { opacity: 0.6 } : undefined}
+            disabled={isRunning || !!submittingAction}
+            style={isRunning ? { opacity: 0.6 } : undefined}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
@@ -675,18 +668,44 @@ const TaskStream: React.FC<TaskStreamProps> = ({ taskId, task, onTaskUpdate, onR
               }
             }}
           />
-          <button
-            className={styles.sendBtn}
-            title="发送"
-            aria-label="发送"
-            disabled={isGenerating || sending || !input.trim()}
-            onClick={() => void handleSend()}
-            style={isGenerating ? { opacity: 0.5 } : undefined}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" />
-            </svg>
-          </button>
+          {isRunning ? (
+            <button
+              className={styles.pauseBtn}
+              title="暂停任务"
+              aria-label="暂停任务"
+              disabled={pauseBusy}
+              onClick={() => void handlePause()}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6" y="5" width="4" height="14" rx="1" />
+                <rect x="14" y="5" width="4" height="14" rx="1" />
+              </svg>
+            </button>
+          ) : isPaused ? (
+            <button
+              className={styles.sendBtn}
+              title="继续任务"
+              aria-label="继续任务"
+              disabled={pauseBusy}
+              onClick={() => void handleResume()}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M8 5v14l11-7z" />
+              </svg>
+            </button>
+          ) : (
+            <button
+              className={styles.sendBtn}
+              title="发送"
+              aria-label="发送"
+              disabled={sending || !input.trim()}
+              onClick={() => void handleSend()}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" />
+              </svg>
+            </button>
+          )}
         </div>
       </div>
     </div>
